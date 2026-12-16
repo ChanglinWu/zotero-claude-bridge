@@ -1,14 +1,14 @@
 ---
 name: zotero
-description: Use the user's Zotero library as Claude's reference library. Subcommands - push (save papers found in this conversation to Zotero by title or short name), sort (organise the library into collections, or build a topic collection for a goal such as a literature review), read (pull Zotero items, PDFs, notes, web snapshots and screenshots into a local Markdown knowledge base), review (write a literature review from the library), ask (answer a question from the library with citations), cite (BibTeX/bibliography for a manuscript), save (save a web page with a full snapshot, like the Zotero browser connector), check (library health). Use whenever the user types /zotero or @zotero, or says things like "push this paper to Zotero", "add these to Zotero", "save to my library", "organise my Zotero", "what does my library say about", "整理我的 Zotero", "推送到 Zotero", "存到文献库", "从 Zotero 里找", "写文献综述", "save this page to Zotero", "把这个网页存到 Zotero", "网页快照".
-argument-hint: "push|save|sort|read|review|ask|cite|check [what]"
+description: Use the user's Zotero library as Claude's reference library. Subcommands - push (save papers found in this conversation to Zotero by title or short name), sort (organise the library into collections, or build a topic collection for a goal such as a literature review), read (pull Zotero items, PDFs, notes, web snapshots and screenshots into a local Markdown knowledge base), review (write a literature review from the library), ask (answer a question from the library with citations), cite (BibTeX/bibliography for a manuscript), save (save a web page with a full snapshot, like the Zotero browser connector), check (library health), map (library guide and collection tree), marks (search the user's highlights and comments). Use whenever the user types /zotero or @zotero, or says things like "push this paper to Zotero", "add these to Zotero", "save to my library", "organise my Zotero", "what does my library say about", "整理我的 Zotero", "推送到 Zotero", "存到文献库", "从 Zotero 里找", "写文献综述", "save this page to Zotero", "把这个网页存到 Zotero", "网页快照", "what did I highlight about", "我标红的内容", "我的高亮".
+argument-hint: "push|save|sort|read|review|ask|cite|check|map|marks [what]"
 ---
 
 # Zotero
 
 The user's Zotero library is reached through the **Claude Bridge for Zotero** plugin running inside the
 user's own Zotero app (no API key; its tools never delete anything). Its tools are `search_items`, `get_item`,
-`get_fulltext`, `get_annotations`, `list_collections`, `get_collection_items`, `recent_items`,
+`get_fulltext`, `library_map`, `set_library_guide`, `search_annotations`, `get_annotations`, `list_collections`, `get_collection_items`, `recent_items`,
 `get_selected_items`, `library_overview`, `find_duplicates`, `export_citations`, `export_markdown`,
 `add_by_identifier`, `add_item`, `update_item`, `add_note`, `create_collection`, `add_to_collection`,
 `remove_from_collection`, `find_pdf`, `save_webpage`, `attach_file`, `get_job`, `select_in_zotero`. They are
@@ -55,7 +55,12 @@ Do not suggest turning the mailbox on unless the user asks how to do more in cha
 
 ## General rules
 
-- Item keys are 8-character IDs such as `3PEADCUU`; always show them so the user can refer back.
+- **Call `library_map` first.** It returns the user's own guide (structure, filing rules, what to ignore), which
+  takes priority over the defaults in this skill, and a compact collection tree with keys. Do not call
+  `list_collections` to explore.
+- Screen cheaply, then read: search inside a collection key, pick from titles, then `get_item` for the few that
+  matter, and full text last. The user's own highlights (`search_annotations`) are a good first screen.
+- Item keys are 8-character IDs such as `ABCD2345`; always show them so the user can refer back.
 - Collections can be given by key, name or path (`Projects/Thesis/Ch2`). Write tools create missing ones.
 - Prefer `add_by_identifier` (DOI, arXiv, ISBN, PMID) over `add_item`: Zotero then fetches the real metadata
   and an open-access PDF itself. Never invent identifiers or metadata.
@@ -178,6 +183,19 @@ answer citing item keys and pages. Say clearly when the library does not cover s
   items (search by title, compare `citationKey` from `get_item`), write `references.bib` (or the requested
   format) next to the file, and list citations that are not in the library (offer to `push` them).
 - For keys/collections: `export_citations` and print or save the result.
+
+## map: library guide
+
+`/zotero map` shows `library_map`. If there is no guide yet, or the user wants it changed, draft one: how the
+library is organised, filing rules, what to ignore (`hide: Old; Temp`), where finished summaries live. Rules only,
+no lists of papers or counts, about one page. Show the draft, and save with `set_library_guide` after the user
+agrees (`replace: true` only after merging with the existing text).
+
+## marks: highlights and comments
+
+`/zotero marks <words | colour | collection>`: `search_annotations` with the matching filters. Quote the marked
+text with paper, page and item key, and keep the user's comments apart from the paper's own words. Colours are
+returned by name; ask what a colour means to the user if it matters and the guide does not say.
 
 ## Other helpers
 

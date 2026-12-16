@@ -294,8 +294,10 @@ https://github.com/ChanglinWu/zotero-claude-bridge
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: SERVER_NAME, title: "Zotero (Claude Bridge)", version },
             instructions:
-              "This server is the user's local Zotero library. Use search_items / get_item / " +
-              "get_fulltext to read it. To save a paper, prefer add_by_identifier with a DOI, " +
+              "This server is the user's local Zotero library. Call library_map first: it returns the user's " +
+              "own guide to the library (if any) and a compact collection tree with keys, so there is no need " +
+              "to list everything. Then use search_items (limited to a collection key) / get_item / " +
+              "get_fulltext to read it. search_annotations finds what the user highlighted or commented.  To save a paper, prefer add_by_identifier with a DOI, " +
               "arXiv ID, ISBN or PMID (Zotero fetches the full metadata and open-access PDF " +
               "itself); fall back to add_item only when no identifier exists. Pass a collection " +
               "name to file it. To work with many papers or long texts, export_markdown them to a local " +
@@ -676,6 +678,55 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       .filter((i) => i.id !== item.id && i.isRegularItem() && norm(field(i, "title")) === title &&
         (!y || !year(i) || year(i) === y))
       .map((i) => i.key);
+  }
+
+  // ----- annotations -----
+
+  const ANNOTATION_TYPES = { 1: "highlight", 2: "note", 3: "image", 4: "ink", 5: "underline", 6: "text" };
+  const ANNOTATION_COLORS = {
+    yellow: "#ffd400", red: "#ff6666", green: "#5fb236", blue: "#2ea8e5",
+    purple: "#a28ae5", magenta: "#e56eee", orange: "#f19837", gray: "#aaaaaa",
+  };
+
+  function colorName(hex) {
+    const h = String(hex || "").toLowerCase();
+    return Object.keys(ANNOTATION_COLORS).find((n) => ANNOTATION_COLORS[n] === h) || h;
+  }
+
+  // Text taken from PDFs has line breaks, ligatures and stray spaces (also between CJK characters)
+  function foldText(t) {
+    return String(t || "").normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+
+  function matchesWords(haystack, words) {
+    const plain = foldText(haystack);
+    const tight = plain.replace(/[\s-]+/g, "");
+    return words.every((w) => plain.includes(w) || tight.includes(w.replace(/[\s-]+/g, "")));
+  }
+
+  // ----- library guide: a standalone note in My Library tagged "zotero-map" -----
+
+  const GUIDE_TAG = "zotero-map";
+
+  async function findGuideNotes() {
+    const s = new Zotero.Search();
+    s.libraryID = Zotero.Libraries.userLibraryID;
+    s.addCondition("tag", "is", GUIDE_TAG);
+    s.addCondition("itemType", "is", "note");
+    s.addCondition("deleted", "false");
+    const notes = (await Zotero.Items.getAsync(await s.search())).filter((n) => n.isNote() && !n.parentItemID);
+    notes.sort((x, y) => (y.dateModified > x.dateModified ? 1 : -1));
+    return notes;
+  }
+
+  // "hide: Old stuff; Temp" lines in the guide keep those collections out of the map
+  function hiddenCollections(guide) {
+    const out = new Set();
+    for (const line of String(guide || "").split("\n")) {
+      const m = line.match(/^[\s>*-]*hide\s*[:：]\s*(.+)$/i);
+      if (m) m[1].split(/[;；]/).map((x) => x.trim().toLowerCase()).filter(Boolean).forEach((x) => out.add(x));
+    }
+    return out;
   }
 
   function homeDir() {
@@ -1113,9 +1164,248 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       },
     },
     {
+      name: "library_map",
+      title: "Library map (call first)",
+      description:
+        "Call this first in any task on the library. Returns the user's own guide (how the library is " +
+        "organised, filing rules, what to ignore) and a compact live collection tree, one line per " +
+        "collection: KEY name (items directly in it / items including subcollections). Much smaller than " +
+        "list_collections. Use the keys with search_items. Use collection to open one branch, depth to go deeper.",
+      annotations: READ,
+      inputSchema: {
+        type: "object",
+        properties: {
+          collection: { type: "string", description: "Only this branch (key, name or path)" },
+          depth: { type: "integer", default: 2, description: "Levels of the tree to show" },
+          include_hidden: { type: "boolean", default: false, description: "Also show collections the guide hides" },
+          ...LIB,
+        },
+      },
+      async run(a) {
+        const libraryID = getLibraryID(a);
+        const isUser = libraryID === Zotero.Libraries.userLibraryID;
+        const notes = isUser ? await findGuideNotes() : [];
+        const guide = notes.length ? htmlToText(notes[0].getNote()) : "";
+        const hidden = a.include_hidden ? new Set() : hiddenCollections(guide);
+        const root = a.collection ? await resolveCollection(libraryID, a.collection, false) : null;
+        const depth = Math.min(Math.max(a.depth || 2, 1), 10);
+
+        const all = Zotero.Collections.getByLibrary(libraryID, true).filter((c) => !c.deleted);
+        const children = new Map();
+        for (const c of all) {
+          const k = c.parentID || 0;
+          if (!children.has(k)) children.set(k, []);
+          children.get(k).push(c);
+        }
+        for (const l of children.values()) {
+          l.sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true }));
+        }
+        const inside = new Map(); // collection id -> set of item ids, subcollections included
+        const collect = (c) => {
+          if (inside.has(c.id)) return inside.get(c.id);
+          const set = new Set(c.getChildItems(true, false));
+          for (const sub of children.get(c.id) || []) collect(sub).forEach((id) => set.add(id));
+          inside.set(c.id, set);
+          return set;
+        };
+        const lines = [];
+        const hiddenNames = [];
+        let deeper = 0;
+        const walk = (c, level) => {
+          if (c !== root && (hidden.has(c.key.toLowerCase()) || hidden.has(collectionPath(c).toLowerCase()))) {
+            hiddenNames.push(collectionPath(c));
+            return;
+          }
+          const subs = children.get(c.id) || [];
+          const own = c.getChildItems(true, false).length;
+          lines.push("  ".repeat(level) + `${c.key} ${c.name} (${own}${subs.length ? "/" + collect(c).size : ""})` +
+            (subs.length && level + 1 >= depth ? ` +${subs.length} sub` : ""));
+          if (level + 1 < depth) subs.forEach((x) => walk(x, level + 1));
+          else deeper += subs.length;
+        };
+        if (root) walk(root, 0);
+        else (children.get(0) || []).forEach((c) => walk(c, 0));
+
+        const out = [];
+        out.push("# Guide written by the user");
+        out.push(guide || (isUser
+          ? "(none yet: after learning the structure, offer to save one with set_library_guide)"
+          : "(guides are kept in My Library)"));
+        if (notes.length > 1) out.push(`(${notes.length} notes are tagged ${GUIDE_TAG}; using the latest, ${notes[0].key})`);
+        out.push("", `# Collections, live: KEY name (direct/with subcollections)${root ? ", branch " + collectionPath(root) : ""}`);
+        out.push(...lines);
+        if (deeper) out.push(`(${deeper} subcollections below this depth: pass collection or a larger depth)`);
+        if (hiddenNames.length) out.push(`Hidden by the guide: ${hiddenNames.join("; ")}`);
+        return out.join("\n");
+      },
+    },
+    {
+      name: "set_library_guide",
+      title: "Save the library guide",
+      description:
+        "Save the guide that library_map returns: a short description of how the library is organised, filing " +
+        "rules and what to ignore. Stored as a standalone Zotero note tagged 'zotero-map', so it syncs and every " +
+        "agent sees the same text. Keep it to rules, not lists of papers. A line 'hide: Old; Temp/Junk' (collection " +
+        "paths or keys, separated by ;) keeps those collections out of the map. Show the user the text first. " +
+        "If a guide exists, replace: true is required.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      write: true,
+      inputSchema: {
+        type: "object",
+        required: ["content"],
+        properties: {
+          content: { type: "string", description: "Plain text or Markdown, stored as written" },
+          replace: { type: "boolean", default: false },
+        },
+      },
+      async run(a) {
+        const libraryID = Zotero.Libraries.userLibraryID;
+        assertEditable(libraryID);
+        const content = String(a.content || "").trim();
+        if (!content) throw new Error("content is empty");
+        if (content.length > 20000) throw new Error("Keep the guide under 20000 characters");
+        const notes = await findGuideNotes();
+        if (notes.length && !a.replace) {
+          throw new Error(`A guide already exists (note ${notes[0].key}). Read it with library_map, merge, then pass replace: true.`);
+        }
+        const note = notes[0] || new Zotero.Item("note");
+        if (!notes.length) {
+          note.libraryID = libraryID;
+          note.addTag(GUIDE_TAG);
+        }
+        note.setNote(`<div data-schema-version="9"><h1>Library guide (zotero-map)</h1><pre>${escapeHTML(content)}</pre></div>`);
+        await note.saveTx();
+        return { status: notes.length ? "replaced" : "added", key: note.key, chars: content.length, zoteroLink: selectURI(note) };
+      },
+    },
+    {
+      name: "search_annotations",
+      title: "Search highlights and comments",
+      description:
+        "Search the user's own PDF/EPUB annotations across the whole library: highlighted or underlined text and " +
+        "comments. These are the passages the user picked out, so they are a good first screen before full text. " +
+        "Filter by words, color, type, collection, annotation tag, date, or only those with comments. Results are " +
+        "grouped by paper, latest annotated first, in reading order. Link to one: " +
+        "zotero://open-pdf/library/items/<attachment>?annotation=<key>.",
+      annotations: READ,
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Words that must all occur in the annotated text or comment. Empty: no word filter" },
+          color: {
+            type: "string",
+            description: "yellow, red, green, blue, purple, magenta, orange, gray, or a hex value like #ffd400",
+          },
+          type: { type: "string", enum: ["highlight", "underline", "note", "text", "image", "ink"] },
+          collection: { type: "string", description: "Collection key, name or path (subcollections included)" },
+          key: { type: "string", description: "Only this item" },
+          tag: { type: "string", description: "Tag on the annotation itself" },
+          with_comment: { type: "boolean", description: "Only annotations that carry a comment" },
+          since: { type: "string", description: "Made or changed on or after this date, YYYY-MM-DD" },
+          limit: { type: "integer", default: 50 },
+          offset: { type: "integer", default: 0 },
+          max_chars: { type: "integer", default: 600, description: "Cut each text to this length" },
+          ...LIB,
+        },
+      },
+      async run(a) {
+        const libraryID = getLibraryID(a);
+        const words = foldText(a.query).split(" ").filter(Boolean);
+        let color = null;
+        if (a.color) {
+          const c = String(a.color).trim().toLowerCase().replace("grey", "gray");
+          color = ANNOTATION_COLORS[c] || (/^#[0-9a-f]{6}$/.test(c) ? c : null);
+          if (!color) throw new Error(`Unknown color "${a.color}". Use ${Object.keys(ANNOTATION_COLORS).join(", ")} or #rrggbb`);
+        }
+        if (a.since && !/^\d{4}-\d{2}-\d{2}$/.test(a.since)) throw new Error("since must be YYYY-MM-DD");
+
+        let only = null; // allowed top-level item ids
+        if (a.key) {
+          const item = await getItemByKey(libraryID, a.key);
+          only = new Set([item.parentItemID || item.id]);
+        } else if (a.collection) {
+          const col = await resolveCollection(libraryID, a.collection, false);
+          only = new Set(col.getChildItems(true, false));
+          for (const sub of col.getDescendents(false, "collection")) {
+            Zotero.Collections.get(sub.id).getChildItems(true, false).forEach((id) => only.add(id));
+          }
+        }
+
+        const rows = await Zotero.DB.queryAsync(
+          "SELECT A.itemID AS id, A.type AS type, A.text AS text, A.comment AS comment, A.color AS color, " +
+          "A.pageLabel AS page, A.sortIndex AS sortIndex, I.key AS key, I.dateAdded AS added, " +
+          "I.dateModified AS modified, F.key AS file, COALESCE(T.parentItemID, T.itemID) AS topID " +
+          "FROM itemAnnotations A JOIN items I ON I.itemID=A.itemID " +
+          "JOIN itemAttachments T ON T.itemID=A.parentItemID JOIN items F ON F.itemID=T.itemID " +
+          "WHERE I.libraryID=? AND A.itemID NOT IN (SELECT itemID FROM deletedItems) " +
+          "AND T.itemID NOT IN (SELECT itemID FROM deletedItems) " +
+          "AND COALESCE(T.parentItemID, T.itemID) NOT IN (SELECT itemID FROM deletedItems)",
+          [libraryID]
+        );
+        let tagged = null;
+        if (a.tag) {
+          tagged = new Set(await Zotero.DB.columnQueryAsync(
+            "SELECT itemID FROM itemTags JOIN tags USING (tagID) WHERE name=? COLLATE NOCASE", [a.tag]
+          ));
+        }
+        const hits = [];
+        for (const r of rows) {
+          const type = ANNOTATION_TYPES[r.type] || String(r.type);
+          if (a.type && type !== a.type) continue;
+          if (color && String(r.color || "").toLowerCase() !== color) continue;
+          if (a.with_comment && !String(r.comment || "").trim()) continue;
+          if (a.since && r.modified < a.since && r.added < a.since) continue;
+          if (only && !only.has(r.topID)) continue;
+          if (tagged && !tagged.has(r.id)) continue;
+          const comment = htmlToText(r.comment);
+          if (words.length && !matchesWords((r.text || "") + " " + comment, words)) continue;
+          hits.push({ id: r.id, type, text: r.text || "", comment, color: r.color, page: r.page, sort: r.sortIndex,
+            key: r.key, added: r.added, file: r.file, top: r.topID });
+        }
+        const latest = new Map();
+        for (const h of hits) if (!(latest.get(h.top) >= h.added)) latest.set(h.top, h.added);
+        hits.sort((x, y) => {
+          if (x.top !== y.top) {
+            const p = latest.get(x.top), q = latest.get(y.top);
+            return p === q ? x.top - y.top : p < q ? 1 : -1;
+          }
+          if (x.file !== y.file) return x.file < y.file ? -1 : 1;
+          return x.sort < y.sort ? -1 : x.sort > y.sort ? 1 : 0;
+        });
+
+        const offset = Math.max(0, a.offset || 0);
+        const page = hits.slice(offset, offset + Math.min(Math.max(a.limit || 50, 1), 500));
+        const max = Math.max(a.max_chars || 600, 50);
+        const cut = (t) => (t.length > max ? t.slice(0, max) + "…" : t);
+        const papers = [];
+        let current = null;
+        for (const h of page) {
+          if (!current || current.id !== h.top) {
+            const item = await Zotero.Items.getAsync(h.top);
+            current = { id: h.top, out: {
+              key: item.key, title: field(item, "title"),
+              by: item.isRegularItem() ? [creatorNames(item)[0], year(item)].filter(Boolean).join(" ") : "",
+              annotations: [],
+            } };
+            papers.push(current);
+          }
+          const an = await Zotero.Items.getAsync(h.id);
+          const tags = an.getTags().map((t) => t.tag);
+          const o = { key: h.key, attachment: h.file, page: h.page || "", type: h.type, color: colorName(h.color) };
+          if (h.text) o.text = cut(h.text.replace(/\s+/g, " ").trim());
+          if (h.comment) o.comment = cut(h.comment);
+          if (tags.length) o.tags = tags;
+          current.out.annotations.push(o);
+        }
+        return { total: hits.length, papers: latest.size, offset, shown: page.length, results: papers.map((x) => x.out) };
+      },
+    },
+    {
       name: "list_collections",
       title: "List collections",
-      description: "All collections (folders) in a library with key, full path and item count.",
+      description:
+        "All collections (folders) in a library with key, full path and item count. Long in big libraries: " +
+        "use library_map unless you need every collection.",
       annotations: READ,
       inputSchema: { type: "object", properties: { ...LIB } },
       async run(a) {
@@ -1142,6 +1432,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           collection: { type: "string" },
           include_subcollections: { type: "boolean", default: false },
           limit: { type: "integer", default: 100 },
+          offset: { type: "integer", default: 0 },
           ...LIB,
         },
       },
@@ -1155,10 +1446,12 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           }
         }
         const items = toTopLevel(await Zotero.Items.getAsync([...new Set(ids)]));
+        const offset = Math.max(0, a.offset || 0);
         return {
           collection: collectionPath(col),
           total: items.length,
-          items: items.slice(0, a.limit || 100).map(summarize),
+          offset,
+          items: items.slice(offset, offset + (a.limit || 100)).map(summarize),
         };
       },
     },
@@ -2035,6 +2328,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           const r = { path: raw };
           try {
             if (!raw.startsWith("/") && !/^[A-Za-z]:\\/.test(raw)) throw new Error("path must be absolute");
+            if (!(await io().exists(raw))) throw new Error("file not found");
             const path = pu().normalize(raw);
             if (!(path === home || path.startsWith(home + "/") || path.startsWith(home + "\\"))) {
               throw new Error("path must be inside the home folder " + home);

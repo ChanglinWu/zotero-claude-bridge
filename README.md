@@ -12,20 +12,15 @@ Papers Claude finds go straight into Zotero, with real metadata, the PDF and dup
 [中文说明](#中文说明) · [Quick start](#quick-start) · [The /zotero skill](#the-zotero-skill) · [Tools](#tools)
 
 ```text
-you › find the latest TSMC paper on its EPIC/COUPE photonic integration and put it in cc/光电子学集成
-claude › Found it: "Optical and Electrical Characterization of a Compact Universal Photonic Engine",
-         ECTC 2025, DOI 10.1109/ECTC51687.2025.00015.
-         Already in your library (E3BHWFBK, PDF attached), so no copy was made.
-         Filed into cc/光电子学集成 (new collection).
+you › find the original transformer paper and the ResNet paper, and put them in Reading/Deep learning
+claude › | 2017 | Attention Is All You Need                    | NeurIPS | already in library, filed | ABCD2345 |
+         | 2016 | Deep Residual Learning for Image Recognition | CVPR    | added, PDF attached       | EFGH6789 |
 
-you › /zotero push the other three TSMC papers too
-claude › | 2021 | Heterogeneous Integration of a Compact Universal Photonic Engine…        | ECTC | added 2PKPSQGG |
-         | 2024 | High Bandwidth and Energy Efficient E-O System Integration Using COUPE | ECTC | added IILN9N2E |
-         | 2025 | TSMC in the Silicon Photonics Era – an electrical perspective         | OFC  | added XWM3QGXY |
+you › what did I highlight in red about attention heads?
+claude › 3 highlights in 2 papers: "Attention Is All You Need", p. 4: "…" ; p. 5, with your comment: "…"
 
-you › /zotero save https://ispsd2027.com/registration/
-claude › Saved to cc/会议资讯 with a full snapshot (9PWZ3AVK). The page says "More information coming soon";
-         saving it again later adds a dated snapshot to the same item.
+you › /zotero save https://example.org/conference/registration
+claude › Saved with a full snapshot. Saving it again later adds a dated snapshot to the same item.
 ```
 
 ## Why this one?
@@ -55,7 +50,7 @@ There are two parts:
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 25 tools |
+| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 28 tools |
 | **Claude Code plugin** `zotero` | in Claude Code | the [`/zotero` skill](claude-plugin/skills/zotero/SKILL.md) and the MCP connection |
 
 ## Quick start
@@ -109,6 +104,8 @@ If you really want chat to use your library, the Zotero plugin can watch a folde
 | `/zotero ask <question>` | Answers from your library, citing item keys and pages. |
 | `/zotero cite <file.tex/.md / keys / collection> [bibtex / ieee / …]` | Builds the bibliography for a manuscript and flags citations that are not in Zotero yet. |
 | `/zotero check` | Reports library health: duplicates, missing PDFs, unfiled items. |
+| `/zotero map` | Shows the library map, and drafts or updates your guide. |
+| `/zotero marks <words / colour / collection>` | Finds your highlights, underlines and comments across the library. |
 
 Writing `@zotero …` or asking in plain words ("push this paper to Zotero", "整理我的 Zotero") also triggers the skill.
 
@@ -131,6 +128,16 @@ The skill needs the Zotero plugin (step 1 of the quick start) for its tools. Per
 ```
 
 
+## Large libraries: the library map
+
+Listing hundreds of collections in every new session is slow to read and costs tokens. `library_map` gives any agent (Claude Code, Codex or another MCP client) one short page instead:
+
+- **Your guide:** a note in Zotero, tagged `zotero-map`, where you describe how the library is organised, your filing rules and what to ignore. It syncs with Zotero and every agent reads the same text. Edit it in Zotero, or ask the agent to draft it: `/zotero map`.
+- **The live tree:** one line per collection with its key and item counts, two levels deep unless asked for more. It is read from Zotero on each call, so it never goes out of date.
+- **Less noise:** a line such as `hide: Old imports; Temp` in the guide keeps those collections out of the map.
+
+`search_annotations` then uses your own highlights as a first screen: "what did I mark in red about thermal resistance?" searches every PDF you have annotated at once.
+
 ## Tools
 
 | Tool | What it does |
@@ -138,7 +145,10 @@ The skill needs the Zotero plugin (step 1 of the quick start) for its tools. Per
 | `search_items` | Quick search (title/author/year, all fields, or everything including PDF full text); filter by collection, tag or type |
 | `get_item` | All metadata, abstract, notes, attachments (with local PDF paths), collections |
 | `get_fulltext` | Text of the PDF/EPUB, paged; indexes the file first if needed |
-| `get_annotations` | Highlights and comments from Zotero's PDF reader |
+| `library_map` | **Call first.** Your own guide to the library plus a compact live collection tree with keys, so an agent does not have to list everything in every session |
+| `set_library_guide` | Save that guide as a Zotero note (tag `zotero-map`) |
+| `search_annotations` | Search everything you highlighted, underlined or commented, across the library: by words, colour, type, collection, tag or date |
+| `get_annotations` | All highlights, underlines and comments of one item |
 | `list_collections` / `get_collection_items` | Browse collections |
 | `recent_items` | Recently added items |
 | `get_selected_items` | Whatever is selected in the Zotero window right now ("summarise this paper") |
@@ -214,6 +224,8 @@ The source is plain JavaScript with no build step: `bootstrap.js` and `src/bridg
 在对话里写 `@zotero …`，或直接说「推送到 Zotero」「整理我的 Zotero」，也能触发这个 skill。
 
 **Claude Code 和聊天的区别**：请在 Claude Code 里使用，也就是命令行或桌面版的 Code 标签页，这里可以把文献存进 Zotero，也能和文献库交互。在聊天页面（桌面版聊天、claude.ai）里，Claude 无法像在 Claude Code 里那样直接保存和交互，所以 skill 只用来检索文献：它会列出文献和 DOI，并给出可以拿到 Claude Code 里运行的 `/zotero push …` 命令。skill 不会去操作屏幕。另外还有一个可选的文件夹中转功能（`extensions.zotero-claude-bridge.mailbox`），默认关闭，详见英文部分。
+
+**大型文献库**：`library_map` 一次返回你写的整理说明（Zotero 里带 `zotero-map` 标签的笔记）和精简的实时分类树，agent 不用每次重新列出全部分类。`search_annotations` 可以跨文献搜索你的高亮、下划线和评论，按关键词、颜色、分类或日期筛选。对应命令是 `/zotero map` 和 `/zotero marks`。
 
 **单独使用 skill**：skill 只有一个文件 [`SKILL.md`](claude-plugin/skills/zotero/SKILL.md)，欢迎阅读、fork 或改成适合你自己的工作流。不装 Claude Code 插件也能用：把它放到 `~/.claude/skills/zotero/`，再用 `claude mcp add` 连接 Zotero（命令见上方英文部分）。个人偏好，比如默认分类，写在你自己的 `~/.claude/CLAUDE.md` 里。
 
