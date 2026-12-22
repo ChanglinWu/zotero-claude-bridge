@@ -725,6 +725,80 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return notes;
   }
 
+  // ----- folder notes: one standalone note per collection, tagged "collection-summary" -----
+  // They say what a collection holds, so that an agent can decide where to look. Papers come and go, so
+  // the text names no papers; whether a note is out of date is worked out live from a record kept
+  // beside the database (which items and subcollections were there when the note was written).
+
+  const FOLDER_TAG = "collection-summary";
+
+  // collection id -> [notes], latest first
+  async function findFolderNotes(libraryID) {
+    const s = new Zotero.Search();
+    s.libraryID = libraryID;
+    s.addCondition("tag", "is", FOLDER_TAG);
+    s.addCondition("itemType", "is", "note");
+    s.addCondition("deleted", "false");
+    const notes = (await Zotero.Items.getAsync(await s.search())).filter((n) => n.isNote() && !n.parentItemID && vis(n));
+    notes.sort((x, y) => (y.dateModified > x.dateModified ? 1 : -1));
+    const map = new Map();
+    for (const n of notes) {
+      for (const id of n.getCollections()) {
+        if (!map.has(id)) map.set(id, []);
+        map.get(id).push(n);
+      }
+    }
+    return map;
+  }
+
+  // the text below the heading
+  function folderNoteText(note) {
+    const t = htmlToText(note.getNote());
+    const k = t.indexOf("\n");
+    return (k < 0 ? "" : t.slice(k + 1)).replace(/\n{2,}/g, "\n").trim();
+  }
+
+  function textHash(t) {
+    let h = 5381;
+    for (const ch of String(t).replace(/\s+/g, " ").trim()) h = ((h * 33) ^ ch.codePointAt(0)) >>> 0;
+    return h.toString(36);
+  }
+
+  function folderRecordFile() {
+    return pu().join(Zotero.DataDirectory.dir, "claude-bridge-folder-notes.json");
+  }
+
+  async function readFolderRecords() {
+    try {
+      return JSON.parse(await Zotero.File.getContentsAsync(folderRecordFile())) || {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  // what a collection holds right now, the folder notes themselves left out
+  function folderMembers(col, noteIDs) {
+    const items = col.getChildItems(false, false).filter((i) => !noteIDs.has(i.id) && vis(i)).map((i) => i.key).sort();
+    const subs = col.getChildCollections(false).filter((c) => !c.deleted).map((c) => c.key).sort();
+    return { items, subs };
+  }
+
+  // "" when the note still fits, else why it may not
+  function folderNoteState(rec, note, now) {
+    if (!rec || rec.note !== note.key) return "";
+    if (rec.hash !== textHash(folderNoteText(note))) return "";
+    const old = new Set(rec.items || []);
+    const cur = new Set(now.items);
+    let changed = 0;
+    for (const k of cur) if (!old.has(k)) changed++;
+    for (const k of old) if (!cur.has(k)) changed++;
+    if (changed && (!old.size || changed >= Math.max(5, Math.ceil(old.size * 0.3)))) {
+      return `${changed} items added or removed since it was written`;
+    }
+    if ((rec.subs || []).join(" ") !== now.subs.join(" ")) return "subcollections changed since it was written";
+    return "";
+  }
+
   // "hide: Old stuff; Temp" lines in the guide keep those collections out of the map
   function hiddenCollections(guide) {
     const out = new Set();
@@ -2109,7 +2183,9 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         "Call this first in any task on the library. Returns the user's own guide (how the library is " +
         "organised, filing rules, what to ignore) and a compact live collection tree, one line per " +
         "collection: KEY name (items directly in it / items including subcollections). Much smaller than " +
-        "list_collections. Use the keys with search_items. Use collection to open one branch, depth to go deeper.",
+        "list_collections. Use the keys with search_items. Use collection to open one branch, depth to go deeper. " +
+        "Text after a dash is the start of that collection's folder note: what it holds, written by an agent to " +
+        "help decide where to look. It is no source for what papers say. describe returns such notes in full.",
       annotations: READ,
       inputSchema: {
         type: "object",
@@ -2117,6 +2193,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           collection: { type: "string", description: "Only this branch (key, name or path)" },
           depth: { type: "integer", default: 2, description: "Levels of the tree to show" },
           include_hidden: { type: "boolean", default: false, description: "Also show collections the guide hides" },
+          describe: {
+            type: "array",
+            items: { type: "string" },
+            description: "Collections (key, name or path, up to 30) whose folder notes to return in full",
+          },
           ...LIB,
         },
       },
@@ -2124,6 +2205,15 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const libraryID = getLibraryID(a);
         const isUser = libraryID === Zotero.Libraries.userLibraryID;
         const notes = isUser ? await findGuideNotes() : [];
+        const folderNotes = await findFolderNotes(libraryID);
+        const records = await readFolderRecords();
+        const noteIDs = new Set([...folderNotes.values()].flat().map((n) => n.id));
+        const noteOf = (c) => {
+          const list = folderNotes.get(c.id);
+          if (!list) return null;
+          const text = folderNoteText(list[0]);
+          return { note: list[0], text, more: list.length - 1, state: folderNoteState(records[c.key], list[0], folderMembers(c, noteIDs)) };
+        };
         const guide = notes.length ? htmlToText(notes[0].getNote()) : "";
         const hidden = a.include_hidden ? new Set() : hiddenCollections(guide);
         const root = a.collection ? await resolveCollection(libraryID, a.collection, false) : null;
@@ -2142,7 +2232,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const inside = new Map(); // collection id -> set of item ids, subcollections included
         const collect = (c) => {
           if (inside.has(c.id)) return inside.get(c.id);
-          const set = new Set(c.getChildItems(true, false));
+          const set = new Set(c.getChildItems(true, false).filter((id) => !noteIDs.has(id)));
           for (const sub of children.get(c.id) || []) collect(sub).forEach((id) => set.add(id));
           inside.set(c.id, set);
           return set;
@@ -2156,9 +2246,13 @@ https://github.com/ChanglinWu/zotero-claude-bridge
             return;
           }
           const subs = children.get(c.id) || [];
-          const own = c.getChildItems(true, false).length;
-          lines.push("  ".repeat(level) + `${c.key} ${c.name} (${own}${subs.length ? "/" + collect(c).size : ""})` +
-            (subs.length && level + 1 >= depth ? ` +${subs.length} sub` : ""));
+          const own = c.getChildItems(true, false).filter((id) => !noteIDs.has(id)).length;
+          lines.push({
+            level,
+            c,
+            text: "  ".repeat(level) + `${c.key} ${c.name} (${own}${subs.length ? "/" + collect(c).size : ""})` +
+              (subs.length && level + 1 >= depth ? ` +${subs.length} sub` : ""),
+          });
           if (level + 1 < depth) subs.forEach((x) => walk(x, level + 1));
           else deeper += subs.length;
         };
@@ -2171,11 +2265,134 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           ? "(none yet: after learning the structure, offer to save one with set_library_guide)"
           : "(guides are kept in My Library)"));
         if (notes.length > 1) out.push(`(${notes.length} notes are tagged ${GUIDE_TAG}; using the latest, ${notes[0].key})`);
+        // The start of each folder note goes on its line, within a budget; the second level first, since
+        // the guide already speaks about the top level.
+        let budget = 2600;
+        let without = 0;
+        let marked = 0;
+        const order = [...lines].sort((x, y) => Math.abs(x.level - 1) - Math.abs(y.level - 1));
+        for (const l of order) {
+          const n = noteOf(l.c);
+          if (!n) {
+            without++;
+            continue;
+          }
+          const first = n.text.split("\n")[0].slice(0, 64);
+          if (first && budget >= first.length) {
+            l.text += ` — ${first}${first.length < n.text.length ? "…" : ""}`;
+            budget -= first.length;
+          } else {
+            l.text += " §";
+            marked++;
+          }
+          if (n.state) l.text += " (note may be outdated)";
+        }
         out.push("", `# Collections, live: KEY name (direct/with subcollections)${root ? ", branch " + collectionPath(root) : ""}`);
-        out.push(...lines);
+        out.push(...lines.map((l) => l.text));
+        if (folderNotes.size) {
+          out.push(`(after a dash: the start of the folder note, what the collection holds${marked ? "; § has a note not shown" : ""}; ` +
+            `full text: describe ["KEY", …]${without ? `; ${without} shown collections have none` : ""})`);
+        }
         if (deeper) out.push(`(${deeper} subcollections below this depth: pass collection or a larger depth)`);
         if (hiddenNames.length) out.push(`Hidden by the guide: ${hiddenNames.join("; ")}`);
+        const wanted = [].concat(a.describe || []).slice(0, 30);
+        if (wanted.length) {
+          out.push("", "# Folder notes (what each collection holds; read the papers for what they say)");
+          let left = 12000;
+          for (const ref of wanted) {
+            let c;
+            try {
+              c = await resolveCollection(libraryID, ref, false);
+            } catch (e) {
+              out.push(`${ref}: ${e.message || e}`);
+              continue;
+            }
+            const n = noteOf(c);
+            if (!n) {
+              out.push(`${c.key} ${collectionPath(c)}: no folder note`);
+              continue;
+            }
+            if (left < n.text.length) {
+              out.push(`${c.key} ${collectionPath(c)}: left out, ask again for fewer`);
+              continue;
+            }
+            left -= n.text.length;
+            out.push(`## ${c.key} ${collectionPath(c)}` + (n.state ? ` (may be outdated: ${n.state})` : "") +
+              (n.more ? ` (${n.more + 1} notes here, latest shown)` : ""), n.text, "");
+          }
+        }
         return out.join("\n");
+      },
+    },
+    {
+      name: "set_collection_summary",
+      title: "Write a collection's folder note",
+      description:
+        "Write or replace the folder note of one collection: a few sentences on what it holds (subject, " +
+        "materials, methods, kinds of items) and where neighbouring things are kept instead. It is stored as a " +
+        "standalone Zotero note in that collection, tagged 'collection-summary'; library_map shows its start " +
+        "on the collection's line and says when the collection has changed much since. Name no papers and give " +
+        "no findings: papers come and go, and what they say is read from the papers. A note the user has " +
+        "edited, or one this Zotero did not write, is replaced only with overwrite: true, after showing them.",
+      annotations: CHANGE,
+      write: true,
+      inputSchema: {
+        type: "object",
+        required: ["collection", "content"],
+        properties: {
+          collection: { type: "string", description: "Key, name or path" },
+          content: { type: "string", description: "Plain text, at most 800 characters; the first sentence is what library_map shows" },
+          title: { type: "string", description: "Heading of the note; default 'Folder note: <collection name>'" },
+          overwrite: { type: "boolean", default: false },
+          ...LIB,
+        },
+      },
+      async run(a) {
+        const libraryID = getLibraryID(a);
+        assertEditable(libraryID);
+        const content = String(a.content || "").replace(/\r/g, "").replace(/\n{2,}/g, "\n").trim();
+        if (!content) throw new Error("content is empty");
+        if (content.length > 800) throw new Error(`Keep a folder note under 800 characters (this has ${content.length}): what it holds, not a review`);
+        const col = await resolveCollection(libraryID, a.collection, false);
+        const all = await findFolderNotes(libraryID);
+        const here = all.get(col.id) || [];
+        if (here.length > 1) {
+          throw new Error(`${here.length} notes tagged ${FOLDER_TAG} are in this collection (${here.map((n) => n.key).join(", ")}): ` +
+            "ask the user which one to keep before writing");
+        }
+        const records = await readFolderRecords();
+        const rec = records[col.key];
+        let note = here[0];
+        let status = "added";
+        if (note) {
+          const current = folderNoteText(note);
+          const ours = rec && rec.note === note.key && rec.hash === textHash(current);
+          if (!ours && !a.overwrite) {
+            throw new Error(`The folder note ${note.key} was edited by the user or written elsewhere. Show them both texts; ` +
+              "replace it with overwrite: true only when they agree. Current text: " + current.slice(0, 600));
+          }
+          status = current === content ? "unchanged" : "replaced";
+        } else {
+          note = new Zotero.Item("note");
+          note.libraryID = libraryID;
+          note.addTag(FOLDER_TAG);
+          note.setCollections([col.id]);
+        }
+        if (status !== "unchanged") {
+          const title = String(a.title || `Folder note: ${col.name}`).replace(/\s+/g, " ").trim();
+          note.setNote(`<div data-schema-version="9"><h1>${escapeHTML(title)}</h1>` +
+            content.split("\n").map((l) => `<p>${escapeHTML(l)}</p>`).join("") + "</div>");
+          await note.saveTx();
+        }
+        const noteIDs = new Set([...all.values()].flat().map((n) => n.id).concat(note.id));
+        records[col.key] = {
+          note: note.key,
+          hash: textHash(folderNoteText(note)),
+          date: new Date().toISOString().slice(0, 10),
+          ...folderMembers(col, noteIDs),
+        };
+        await Zotero.File.putContentsAsync(folderRecordFile(), JSON.stringify(records));
+        return { status, key: note.key, collection: collectionPath(col), chars: content.length, zoteroLink: selectURI(note) };
       },
     },
     {

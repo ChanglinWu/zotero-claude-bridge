@@ -1,7 +1,7 @@
 ---
 name: zotero
-description: Work with the user's Zotero library through the Claude Bridge for Zotero tools. Subcommands - push (save papers found in this conversation, by title, short name, DOI or arXiv ID), save (web page with a full snapshot), ask (answer from the library with citations), read (export items to a local Markdown knowledge base), review (literature review from the library), sort (organise collections, also for a goal such as a review), cite (BibTeX or bibliography for a manuscript), marks (the user's highlights and comments), map (library guide and collection tree), check (library health, duplicates). Use whenever the user types /zotero or @zotero, or says things like "push this paper to Zotero", "add these to Zotero", "save this page to Zotero", "organise my Zotero", "what does my library say about", "what did I highlight about", "merge the duplicates", "推送到 Zotero", "存到文献库", "把这个网页存到 Zotero", "整理我的 Zotero", "从 Zotero 里找", "写文献综述", "我标红的内容", "合并重复".
-argument-hint: "push|save|ask|read|review|sort|cite|marks|map|check [what]"
+description: Work with the user's Zotero library through the Claude Bridge for Zotero tools. Subcommands - push (save papers found in this conversation, by title, short name, DOI or arXiv ID), save (web page with a full snapshot), ask (answer from the library with citations), read (export items to a local Markdown knowledge base), review (literature review from the library), sort (organise collections, also for a goal such as a review), explain (answer the user's highlights and save the answers as notes), folders (short notes on what each collection holds), cite (BibTeX or bibliography for a manuscript), marks (the user's highlights and comments), map (library guide and collection tree), check (library health, duplicates). Use whenever the user types /zotero or @zotero, or says things like "push this paper to Zotero", "add these to Zotero", "save this page to Zotero", "organise my Zotero", "what does my library say about", "what did I highlight about", "merge the duplicates", "推送到 Zotero", "存到文献库", "把这个网页存到 Zotero", "整理我的 Zotero", "从 Zotero 里找", "写文献综述", "我标红的内容", "解释我的高亮", "文件夹说明", "合并重复".
+argument-hint: "push|save|ask|read|review|sort|explain|folders|cite|marks|map|check [what]"
 ---
 
 # Zotero
@@ -137,6 +137,36 @@ search the files as needed.
 3. **Show the plan**: the tree with counts, sample titles per node, what would leave a collection, and what
    you could not place. Wait for the user.
 4. **Apply** as one batch (see "Changing many items") and report the `plan_id`.
+
+## explain: answer the user's highlights
+
+`/zotero explain [paper | recent | colour | words]`
+
+A highlight often marks a passage that is dense or was not understood, and so asks for an
+explanation. Start with highlights that carry a question (a comment, or the tag `question`), newest first
+(`search_annotations`, or `query` on the `annotations` table). Check the item's notes first: do not answer
+twice. Read around each highlight with `read_items` (`queries` from its words, then `passages`), not the
+whole paper unless it is short.
+
+For each highlight write what the paper says, then the explanation, and keep the two apart. Say what was
+not read (figures, supplement, cited papers). Where the user doubts a paper, say what can be checked and how;
+give no verdict. Save one note per paper under the item: `add_note` with `parent_key` and the tag
+`agent-explain`.
+
+## folders: say what each collection holds
+
+A folder note is a few sentences kept in a collection: its subject, materials, methods, the kinds of items,
+and where neighbouring things are kept instead. `library_map` shows the start of each note on the
+collection's line; `describe: [keys]` returns notes in full.
+
+- Use them to decide where to look, never as a source: what papers say is read from abstracts and full text.
+  A missing or outdated note is no obstacle, search anyway.
+- Write with `set_collection_summary`, at most 800 characters, the first sentence carrying the gist. Name no
+  papers and no findings: papers are added, merged and removed. Draft from the titles (`query`); read a few
+  abstracts where the name is vague or two neighbouring collections share a material but differ in purpose.
+  Write "not here" only about collections that were looked at.
+- `library_map` marks a note "may be outdated" when the collection changed much. After filing papers, or on
+  that mark, offer to refresh the notes concerned. A note the user edited is replaced only when they agree.
 
 ## cite · marks · map · check
 

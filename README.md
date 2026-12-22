@@ -50,7 +50,7 @@ There are two parts:
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 34 tools |
+| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 35 tools |
 | **Claude Code plugin** `zotero` | in Claude Code | the [`/zotero` skill](claude-plugin/skills/zotero/SKILL.md) and the MCP connection |
 
 ## Quick start
@@ -181,6 +181,7 @@ Batch changes can be turned off with `extensions.zotero-claude-bridge.batch` = `
 | `get_fulltext` | Text of one PDF/EPUB, paged; indexes the file first if needed |
 | `library_map` | **Call first.** Your own guide to the library plus a compact live collection tree with keys, so an agent does not have to list everything in every session |
 | `set_library_guide` | Save that guide as a Zotero note (tag `zotero-map`) |
+| `set_collection_summary` | Write a collection's **folder note**: a few sentences on what it holds, kept as a note in the collection (tag `collection-summary`). `library_map` shows its start on the collection's line, returns notes in full with `describe`, and says when a collection has changed much since its note was written |
 | `search_annotations` | Search everything you highlighted, underlined or commented, across the library: by words, colour, type, collection, tag or date |
 | `get_annotations` | All highlights, underlines and comments of one item |
 | `list_collections` / `get_collection_items` | Browse collections |
@@ -237,7 +238,7 @@ Every tool states all four MCP hints explicitly, so a client that asks before so
 | Read | true | false | false | all `search_`, `get_`, `list_`, `read_`, `library_` tools, `query`, `batch_plan`, `find_duplicates`, `recent_items`, `export_citations`, `select_in_zotero` |
 | Add | false | false | false | `add_item`, `add_note`, `create_collection`, `add_to_collection`, `attach_file`, `export_markdown`, `batch_apply_additions` |
 | Add, using online services | false | false | true | `add_by_identifier`, `find_pdf`, `save_webpage` |
-| Change existing data | false | true | false | `update_item`, `remove_from_collection`, `set_library_guide`, `batch_apply_changes`, `batch_undo` |
+| Change existing data | false | true | false | `update_item`, `remove_from_collection`, `set_library_guide`, `set_collection_summary`, `batch_apply_changes`, `batch_undo` |
 
 `export_markdown` writes only inside its `folder` argument, so a client can grade it by that path.
 
