@@ -161,7 +161,10 @@ collection's line; `describe: [keys]` returns notes in full.
 
 - Use them to decide where to look, never as a source: what papers say is read from abstracts and full text.
   A missing or outdated note is no obstacle, search anyway.
-- Write with `set_collection_summary`, at most 800 characters, the first sentence carrying the gist. Name no
+- Write with `set_collection_summary`, at most 800 characters, the first sentence carrying the gist. Write in
+  English by default: most of the literature is, and the notes then carry the field's terms. When the user also
+  wants their own language, add it as a second paragraph under the English, never instead of it; when adding a
+  language to an existing note, keep the text that is there. Name no
   papers and no findings: papers are added, merged and removed. Draft from the titles (`query`); read a few
   abstracts where the name is vague or two neighbouring collections share a material but differ in purpose.
   Write "not here" only about collections that were looked at.

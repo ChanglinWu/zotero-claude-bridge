@@ -2341,7 +2341,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         required: ["collection", "content"],
         properties: {
           collection: { type: "string", description: "Key, name or path" },
-          content: { type: "string", description: "Plain text, at most 800 characters; the first sentence is what library_map shows" },
+          content: { type: "string", description: "Plain text, at most 800 characters, in English unless the user asks for another language (a second paragraph may repeat it in their language); the first sentence is what library_map shows" },
           title: { type: "string", description: "Heading of the note; default 'Folder note: <collection name>'" },
           overwrite: { type: "boolean", default: false },
           ...LIB,
