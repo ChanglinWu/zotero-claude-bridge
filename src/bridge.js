@@ -300,8 +300,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
               "get_fulltext to read it. search_annotations finds what the user highlighted or commented.  To save a paper, prefer add_by_identifier with a DOI, " +
               "arXiv ID, ISBN or PMID (Zotero fetches the full metadata and open-access PDF " +
               "itself); fall back to add_item only when no identifier exists. Pass a collection " +
-              "name to file it. To work with many papers or long texts, export_markdown them to a local " +
-              "folder and read the files instead of calling get_fulltext repeatedly. Nothing is ever deleted. " +
+              "name to file it. To read several papers, use read_items once (with query for just the relevant " +
+              "passages) instead of calling get_fulltext repeatedly; export_markdown puts texts in a local folder. Nothing is ever deleted. " +
               "Item keys are 8-character IDs like 'ABCD2345'.",
           });
         }
@@ -729,6 +729,115 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return out;
   }
 
+  // ----- reading several papers in one call -----
+
+  const STOP_WORDS = new Set(("a an and are as at be by can do does for from how in into is it its of on or " +
+    "that the their this to was were what when where which with").split(" "));
+
+  function queryTerms(query) {
+    const out = [];
+    for (const m of String(query || "").matchAll(/"([^"]+)"|(\S+)/g)) {
+      const t = foldText(m[1] || m[2]).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+      if (t && (m[1] || !STOP_WORDS.has(t)) && !out.includes(t)) out.push(t);
+    }
+    return out;
+  }
+
+  // The reference list is about 15 % of a paper and rarely what is asked for
+  function splitReferences(text) {
+    const re = /^[\s\d.]*(?:references?|bibliography|literature cited|参考文献)\s*:?\s*$/gim;
+    let at = -1;
+    for (const m of text.matchAll(re)) at = m.index;
+    if (at < text.length * 0.4) return { body: text, cut: 0 };
+    const tail = text.slice(at);
+    // Reference entries are full of years. The list ends where three blocks in a row have almost
+    // none: what follows (appendix, methods, supplement) is kept.
+    const block = 1200;
+    let end = 0;
+    let quiet = 0;
+    for (let k = 0; k < tail.length && quiet < 3; k += block) {
+      const years = [...tail.slice(k, k + block).matchAll(/(?<!\d)(?:19|20)\d{2}(?!\d)/g)];
+      if (years.length >= 3) {
+        const eol = tail.indexOf("\n", k + years[years.length - 1].index);
+        end = eol < 0 ? tail.length : eol;
+        quiet = 0;
+      } else {
+        quiet++;
+      }
+    }
+    if (!end) return { body: text, cut: 0 };
+    return { body: text.slice(0, at) + tail.slice(end), cut: end };
+  }
+
+  // Best text of an item: Zotero's main attachment first; other files are only named
+  async function mainText(item) {
+    const list = item.isAttachment() ? [item] : item.isRegularItem() ? await item.getBestAttachments() : [];
+    for (const att of list) {
+      if (!att || att.deleted || !att.isFileAttachment()) continue;
+      const text = await attachmentText(att, true);
+      if (text && text.trim()) {
+        return { att, text, others: list.filter((x) => x !== att && x.isFileAttachment()) };
+      }
+    }
+    return { att: null, text: "", others: [] };
+  }
+
+  // Passages of about 700 characters; page numbers when the text has page breaks
+  function passagesOf(text) {
+    const pages = text.split("\f");
+    const out = [];
+    pages.forEach((page, i) => {
+      const clean = page.replace(/(\p{Ll})[-\u00ad]\s*\n\s*(\p{Ll})/gu, "$1$2");
+      let buf = "";
+      const push = () => {
+        const t = buf.replace(/\s+/g, " ").trim();
+        if (t.length > 40) out.push({ page: pages.length > 1 ? i + 1 : null, text: t });
+        buf = "";
+      };
+      for (const part of clean.split(/(?<=[.!?。！？；])\s+|\n\s*\n|(?<=[。！？；])/)) {
+        if (buf && buf.length + part.length > 700) push();
+        // a part without sentence ends (tables, lists) is cut at a fixed length
+        for (let k = 0; k < part.length; k += 1400) {
+          if (k) push();
+          buf += " " + part.slice(k, k + 1400);
+        }
+      }
+      push();
+    });
+    return out;
+  }
+
+  function rankPassages(passages, terms) {
+    const tightTerms = terms.map((t) => t.replace(/[\s-]+/g, ""));
+    const hits = passages.map((p, i) => {
+      const plain = foldText(p.text);
+      const tight = plain.replace(/[\s-]+/g, "");
+      // short words only as whole words, so that "InP" does not match "input"
+      const has = terms.map((t, j) => (/^[a-z0-9]{1,3}$/.test(t)
+        ? new RegExp(`(?<![a-z0-9])${t}(?![a-z0-9])`).test(plain)
+        : plain.includes(t) || tight.includes(tightTerms[j])));
+      return { ...p, i, has, n: has.filter(Boolean).length };
+    });
+    const weight = terms.map((_, j) => Math.log(1 + hits.length / (1 + hits.filter((h) => h.has[j]).length)) + 0.2);
+    const need = Math.ceil(terms.length / 2);
+    const good = hits.filter((h) => h.n >= need);
+    for (const h of good) h.score = h.has.reduce((sum, x, j) => sum + (x ? weight[j] : 0), 0) + h.n;
+    good.sort((x, y) => y.score - x.score || x.i - y.i);
+    return { good, missing: terms.filter((_, j) => !hits.some((h) => h.has[j])) };
+  }
+
+  // Share a character budget: short texts are given whole, long ones share the rest equally
+  function shareBudget(lengths, total) {
+    const share = new Array(lengths.length).fill(0);
+    let left = total;
+    const order = lengths.map((n, i) => [n, i]).sort((x, y) => x[0] - y[0]);
+    order.forEach(([n, i], k) => {
+      share[i] = Math.min(n, Math.floor(left / (order.length - k)));
+      left -= share[i];
+    });
+    return share;
+  }
+
   function homeDir() {
     const svc = typeof Services !== "undefined" ? Services : Zotero.getMainWindow().Services;
     return svc.dirsvc.get("Home", Components.interfaces.nsIFile).path;
@@ -945,7 +1054,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       await io().makeDirectory(assetsDir, { createAncestors: true, ignoreExisting: true });
       const name = `${att.key}_${pu().filename(src)}`;
       const dest = pu().join(assetsDir, name);
-      await io().copy(src, dest);
+      if (!(await io().exists(dest))) await io().copy(src, dest);
       imgLines.push(`![${att.getField("title") || name}](assets/${encodeURI(name)})`, `Local file: ${dest}`, "");
       images++;
     }
@@ -986,8 +1095,18 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     },
   };
 
-  const READ = { readOnlyHint: true, openWorldHint: false };
-  const ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+  // Hints for clients that ask the user before some calls. All four are always given, so that
+  // no client has to fall back on defaults or guess from the tool name.
+  //   destructiveHint: can change or take away something that was there before
+  //   openWorldHint:   contacts servers on the internet
+  const hints = (readOnly, destructive, idempotent, openWorld) => ({
+    readOnlyHint: readOnly, destructiveHint: destructive, idempotentHint: idempotent, openWorldHint: openWorld,
+  });
+  const READ = hints(true, false, true, false);
+  const ADD = hints(false, false, false, false);      // adds something each time
+  const ADD_ONCE = hints(false, false, true, false);  // adds; repeating it changes nothing more
+  const ADD_ONLINE = hints(false, false, true, true); // adds, using online services
+  const CHANGE = hints(false, true, true, false);     // overwrites or takes away existing data
 
   const TOOLS = [
     // ---------------- read ----------------
@@ -1092,7 +1211,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       title: "Read full text",
       description:
         "Read the extracted text of an item's PDF/EPUB/HTML attachment(s) (or of an attachment key). " +
-        "Indexes the file first if needed. Use offset/max_chars to page through long papers.",
+        "Indexes the file first if needed. Use offset/max_chars to page through long papers. For more than one " +
+        "paper, or to find passages about something, use read_items.",
       annotations: READ,
       inputSchema: {
         type: "object",
@@ -1128,6 +1248,151 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const header = `[chars ${offset}-${offset + chunk.length} of ${text.length}` +
           (offset + chunk.length < text.length ? `; continue with offset=${offset + chunk.length}` : "") + "]\n";
         return header + chunk;
+      },
+    },
+    {
+      name: "read_items",
+      title: "Read several papers at once",
+      description:
+        "Read the text of many papers in ONE call, within one total size limit. Prefer this to calling " +
+        "get_fulltext once per paper. With query, only the passages that match best are returned for each paper " +
+        "(with page numbers where known), which is usually enough and far shorter; a collection can be screened " +
+        "this way. Without query, the full text is returned, the limit being shared between the papers. " +
+        "Reference lists are left out and the omission is stated.",
+      annotations: READ,
+      inputSchema: {
+        type: "object",
+        properties: {
+          keys: { type: "array", items: { type: "string" }, description: "Item or attachment keys" },
+          collection: { type: "string", description: "Or a whole collection, with subcollections (key, name or path)" },
+          query: {
+            type: "string",
+            description: "Return only passages about this. A few specific words; use \"quotes\" for a phrase",
+          },
+          max_chars: { type: "integer", default: 50000, description: "Total size of the answer, at most 180000" },
+          passages_per_item: { type: "integer", default: 4, description: "With query: the most passages per paper" },
+          offset: { type: "integer", default: 0, description: "Without query, one key only: continue from here" },
+          include_references: { type: "boolean", default: false },
+          limit: { type: "integer", default: 50, description: "Most papers to look at, up to 200" },
+          skip: { type: "integer", default: 0, description: "Papers to skip, to go on through a large collection" },
+          ...LIB,
+        },
+      },
+      async run(a) {
+        const libraryID = getLibraryID(a);
+        const errors = [];
+        let items = [];
+        for (const k of a.keys || []) {
+          try {
+            items.push(await getItemByKey(libraryID, k));
+          } catch (e) {
+            errors.push(String(e.message || e));
+          }
+        }
+        if (a.collection) {
+          const col = await resolveCollection(libraryID, a.collection, false);
+          let ids = col.getChildItems(true, false);
+          for (const sub of col.getDescendents(false, "collection")) {
+            ids = ids.concat(Zotero.Collections.get(sub.id).getChildItems(true, false));
+          }
+          items = items.concat(toTopLevel(await Zotero.Items.getAsync([...new Set(ids)])).filter((i) => !i.isNote()));
+        }
+        items = [...new Map(items.map((i) => [i.id, i])).values()];
+        if (!items.length) throw new Error(errors.join("; ") || "Give keys or a collection");
+        const found = items.length;
+        const skip = Math.max(0, a.skip || 0);
+        items = items.slice(skip, skip + Math.min(Math.max(a.limit || 50, 1), 200));
+        const max = Math.min(Math.max(a.max_chars || 50000, 1000), 180000);
+        const terms = queryTerms(a.query);
+        if (a.query && !terms.length) throw new Error("query has no usable words");
+        const offset = Math.max(0, a.offset || 0);
+        if (offset && (terms.length || items.length > 1)) throw new Error("offset works with a single key and no query");
+
+        const docs = [];
+        const noText = [];
+        for (const item of items) {
+          await item.loadAllData();
+          const top = item.isTopLevelItem() ? item : Zotero.Items.get(item.parentItemID);
+          const main = await mainText(item);
+          const by = top.isRegularItem() ? [creatorNames(top)[0], year(top)].filter(Boolean).join(" ") : "";
+          const d = { key: item.key, head: `## ${item.key} | ${by} | ${field(top, "title") || field(item, "title")}`, att: main.att };
+          if (main.text) {
+            const r = a.include_references ? { body: main.text, cut: 0 } : splitReferences(main.text);
+            d.text = r.body.trim();
+            d.cut = r.cut;
+            d.others = main.others;
+          } else {
+            const abstract = top.isRegularItem() ? field(top, "abstractNote") : "";
+            if (!abstract) {
+              noText.push(item.key);
+              continue;
+            }
+            d.text = abstract;
+            d.abstractOnly = true;
+          }
+          docs.push(d);
+        }
+
+        const out = [];
+        const info = (d, extra) => {
+          const bits = [extra];
+          if (d.abstractOnly) bits.push("abstract only, no full text");
+          if (d.cut) bits.push(`reference list omitted, ${d.cut} chars`);
+          if (d.others && d.others.length && !terms.length) {
+            bits.push("other files: " + d.others.slice(0, 5).map((x) => `${x.key} ${field(x, "title")}`).join(", "));
+          }
+          return `[${bits.filter(Boolean).join("; ")}]`;
+        };
+        if (terms.length) {
+          const nothing = [];
+          const hits = [];
+          for (const d of docs) {
+            const r = rankPassages(passagesOf(d.text), terms);
+            if (r.good.length) hits.push({ d, ...r });
+            else nothing.push(d.key);
+          }
+          hits.sort((x, y) => y.good[0].score - x.good[0].score);
+          const per = Math.min(Math.max(a.passages_per_item || 4, 1), 30);
+          // first the best passage of every paper, then the second best, … until the limit is reached
+          let used = hits.reduce((n, h) => n + h.d.head.length + 60, 0);
+          for (const h of hits) h.pick = [];
+          fill: for (let round = 0; round < per; round++) {
+            for (const h of hits) {
+              const p = h.good[round];
+              if (!p) continue;
+              if (used + p.text.length + 12 > max) break fill;
+              h.pick.push(p);
+              used += p.text.length + 12;
+            }
+          }
+          const shown = hits.filter((h) => h.pick.length);
+          const unshown = hits.filter((h) => !h.pick.length).map((h) => h.d.key);
+          for (const h of shown) {
+            out.push(h.d.head);
+            out.push(info(h.d, `${h.pick.length} of ${h.good.length} matching passages` +
+              (h.missing.length ? `; not in this text: ${h.missing.join(", ")}` : "")));
+            h.pick.sort((x, y) => x.i - y.i);
+            for (const p of h.pick) out.push(`${p.page ? `(p. ${p.page}) ` : "- "}${p.text}`);
+            out.push("");
+          }
+          if (unshown.length) out.push(`Matched, but left out by max_chars: ${unshown.join(" ")}`);
+          if (nothing.length) out.push(`No matching passage: ${nothing.join(" ")}`);
+          out.unshift(`Passages for: ${terms.join(" | ")} (${shown.length} of ${docs.length} papers, best match first)`, "");
+        } else {
+          const share = shareBudget(docs.map((d) => Math.max(0, d.text.length - offset)), max);
+          docs.forEach((d, i) => {
+            const end = offset + share[i];
+            out.push(d.head);
+            out.push(info(d, end < d.text.length
+              ? `chars ${offset}-${end} of ${d.text.length}; continue: read_items keys ["${d.key}"] offset ${end}`
+              : `chars ${offset}-${d.text.length} of ${d.text.length}, complete`));
+            out.push(d.text.slice(offset, end), "");
+          });
+        }
+        if (noText.length) out.push(`No text at all (try find_pdf): ${noText.join(" ")}`);
+        if (errors.length) out.push("Errors: " + errors.join("; "));
+        if (skip + items.length < found) out.push(`Looked at ${skip + items.length} of ${found} papers; continue with skip ${skip + items.length}.`);
+        return out.join("\n");
       },
     },
     {
@@ -1248,7 +1513,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         "agent sees the same text. Keep it to rules, not lists of papers. A line 'hide: Old; Temp/Junk' (collection " +
         "paths or keys, separated by ;) keeps those collections out of the map. Show the user the text first. " +
         "If a guide exists, replace: true is required.",
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      annotations: CHANGE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1565,7 +1830,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         "free text or as DOI/arXiv URLs). Zotero fetches complete metadata itself and, by default, tries " +
         "to attach an open-access PDF. Existing items with the same identifier are reused, not duplicated. " +
         "Optionally file into a collection (created if missing) and add tags.",
-      annotations: ADD,
+      annotations: ADD_ONLINE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1708,7 +1973,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       title: "Update item",
       description:
         "Change fields of an existing item and/or add or remove tags. Only the fields given are changed.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: CHANGE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1776,7 +2041,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       name: "create_collection",
       title: "Create collection",
       description: "Create a collection. Use a path like 'Projects/Thesis/Ch2' to create nested ones.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: ADD_ONCE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1794,7 +2059,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       name: "add_to_collection",
       title: "File items into collection",
       description: "Add existing items to a collection (created if missing). Items stay in their other collections.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: ADD_ONCE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1824,7 +2089,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       name: "find_pdf",
       title: "Find open-access PDF",
       description: "Ask Zotero to find and attach an open-access PDF for existing items (via DOI / Unpaywall / URL).",
-      annotations: ADD,
+      annotations: ADD_ONLINE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1847,7 +2112,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       description:
         "Take items out of one collection (to move them, add_to_collection first, then this). " +
         "The items stay in the library and in their other collections; nothing is deleted.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: CHANGE,
       write: true,
       inputSchema: {
         type: "object",
@@ -1966,11 +2231,13 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       description:
         "Write items to a local folder as Markdown files (YAML front matter, metadata, abstract, notes, " +
         "PDF annotations and, optionally, the full text of PDFs/EPUBs/web snapshots). Image attachments " +
-        "(screenshots, figures) are copied to <folder>/assets and linked. Also writes <folder>/index.md. " +
+        "(screenshots, figures) are copied to <folder>/assets and linked, and <folder>/index.md lists the items. " +
+        "Existing files are kept and reported as 'exists'; with overwrite: true they are refreshed and the old " +
+        "version is moved to <folder>/.previous/. Nothing is written outside the folder. Returns every file written. " +
         "Use this instead of get_fulltext when the content should stay available on disk, and to save tokens: " +
         "the text goes straight to disk and only a file list comes back. Choose items with keys, a collection, " +
         "or a search query.",
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: ADD_ONCE,
       inputSchema: {
         type: "object",
         required: ["folder"],
@@ -1981,6 +2248,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           query: { type: "string", description: "Export the results of an 'everything' search" },
           include_fulltext: { type: "boolean", default: true },
           max_chars_per_item: { type: "integer", default: 400000 },
+          overwrite: { type: "boolean", default: false, description: "Refresh files that already exist (old versions are kept)" },
           limit: { type: "integer", default: 200 },
           ...LIB,
         },
@@ -2017,23 +2285,65 @@ https://github.com/ChanglinWu/zotero-claude-bridge
 
         await io().makeDirectory(folder, { createAncestors: true, ignoreExisting: true });
         const assetsDir = pu().join(folder, "assets");
-        const written = [];
-        const index = ["# Zotero export", "", `Exported ${new Date().toISOString()} from Zotero`, ""];
+        const previousDir = pu().join(folder, ".previous", new Date().toISOString().replace(/[:.]/g, "-"));
+        const keepOld = async (file) => {
+          await io().makeDirectory(previousDir, { createAncestors: true, ignoreExisting: true });
+          await io().move(file, pu().join(previousDir, pu().filename(file)));
+        };
+        const files = [];
+        const lines = new Map(); // key -> index line
         for (const item of items) {
           await item.loadAllData();
+          const name = markdownFileName(item);
+          const file = pu().join(folder, name);
+          lines.set(item.key, `- [${field(item, "title") || item.key}](${name}) — ` +
+            `${creatorNames(item, 3).join("; ")} ${year(item)} \`${item.key}\``);
+          const exists = await io().exists(file);
+          if (exists && !a.overwrite) {
+            files.push({ key: item.key, file, status: "exists" });
+            continue;
+          }
           const md = await itemToMarkdown(item, {
             fulltext: a.include_fulltext !== false,
             maxChars: a.max_chars_per_item || 400000,
             assetsDir,
           });
-          const file = pu().join(folder, markdownFileName(item));
+          let status = "written";
+          if (exists) {
+            if ((await Zotero.File.getContentsAsync(file)) === md.text) {
+              files.push({ key: item.key, file, status: "unchanged" });
+              continue;
+            }
+            await keepOld(file);
+            status = "refreshed";
+          }
           await Zotero.File.putContentsAsync(file, md.text);
-          written.push({ key: item.key, file, chars: md.text.length, fulltext: md.hasFullText, images: md.images });
-          index.push(`- [${field(item, "title") || item.key}](${markdownFileName(item)}) — ` +
-            `${creatorNames(item, 3).join("; ")} ${year(item)} \`${item.key}\``);
+          files.push({ key: item.key, file, status, chars: md.text.length, fulltext: md.hasFullText, images: md.images });
         }
-        await Zotero.File.putContentsAsync(pu().join(folder, "index.md"), index.join("\n") + "\n");
-        return { folder, files: written.length, items: written };
+
+        // The index grows with each export. An index.md that is not ours is left alone.
+        let indexFile = pu().join(folder, "index.md");
+        const header = "# Zotero export";
+        let old = (await io().exists(indexFile)) ? await Zotero.File.getContentsAsync(indexFile) : "";
+        if (old && !old.startsWith(header)) {
+          indexFile = pu().join(folder, "zotero-index.md");
+          old = (await io().exists(indexFile)) ? await Zotero.File.getContentsAsync(indexFile) : "";
+        }
+        const kept = old.split("\n").filter((l) => {
+          const m = l.match(/^- .*`([A-Z0-9]{8})`\s*$/);
+          return m && !lines.has(m[1]);
+        });
+        await Zotero.File.putContentsAsync(indexFile,
+          [header, "", `Updated ${new Date().toISOString()} from Zotero`, "", ...kept, ...lines.values()].join("\n") + "\n");
+
+        const count = (x) => files.filter((f) => f.status === x).length;
+        const summary = {
+          folder, written: count("written"), refreshed: count("refreshed"),
+          unchanged: count("unchanged"), exists: count("exists"), index: indexFile, files,
+        };
+        if (summary.refreshed) summary.previousVersions = previousDir;
+        if (summary.exists) summary.note = "Files that already existed were kept. Pass overwrite: true to refresh them.";
+        return summary;
       },
     },
     {
@@ -2046,7 +2356,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         "snapshot is indexed, so it is searchable and readable with get_fulltext / export_markdown. " +
         "If the URL is already in the library, a new dated snapshot is added to that item instead of " +
         "creating a duplicate. With parent_key, the snapshot is attached to that existing item.",
-      annotations: ADD,
+      annotations: hints(false, false, false, true),
       write: true,
       inputSchema: {
         type: "object",
@@ -2287,7 +2597,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         "absolute and inside the user's home folder. A file already attached to the same item (same size and " +
         "content) is reported as 'existing', not added again. Zotero indexes new files for full-text search " +
         "in the background. Large batches may return a job_id: use get_job.",
-      annotations: ADD,
+      annotations: ADD_ONCE,
       write: true,
       inputSchema: {
         type: "object",
@@ -2393,7 +2703,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       name: "select_in_zotero",
       title: "Show item in Zotero",
       description: "Bring the Zotero window forward and select the given item so the user can look at it.",
-      annotations: { readOnlyHint: true, openWorldHint: false },
+      annotations: READ,
       inputSchema: {
         type: "object",
         required: ["key"],

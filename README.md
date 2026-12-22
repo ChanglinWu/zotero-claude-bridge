@@ -50,7 +50,7 @@ There are two parts:
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 28 tools |
+| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 29 tools |
 | **Claude Code plugin** `zotero` | in Claude Code | the [`/zotero` skill](claude-plugin/skills/zotero/SKILL.md) and the MCP connection |
 
 ## Quick start
@@ -144,7 +144,8 @@ Listing hundreds of collections in every new session is slow to read and costs t
 |---|---|
 | `search_items` | Quick search (title/author/year, all fields, or everything including PDF full text); filter by collection, tag or type |
 | `get_item` | All metadata, abstract, notes, attachments (with local PDF paths), collections |
-| `get_fulltext` | Text of the PDF/EPUB, paged; indexes the file first if needed |
+| `read_items` | **Read many papers in one call**, within one total size limit. With `query` it returns only the best matching passages of each paper (with page numbers where known), so a whole collection can be screened at once. Reference lists are left out |
+| `get_fulltext` | Text of one PDF/EPUB, paged; indexes the file first if needed |
 | `library_map` | **Call first.** Your own guide to the library plus a compact live collection tree with keys, so an agent does not have to list everything in every session |
 | `set_library_guide` | Save that guide as a Zotero note (tag `zotero-map`) |
 | `search_annotations` | Search everything you highlighted, underlined or commented, across the library: by words, colour, type, collection, tag or date |
@@ -161,7 +162,7 @@ Listing hundreds of collections in every new session is slow to read and costs t
 | `create_collection` / `add_to_collection` / `remove_from_collection` | Organise items; removing only takes an item out of one collection |
 | `library_overview` | Counts by type, unfiled items, items without a PDF, duplicate sets, retracted papers, collection tree, top tags |
 | `find_duplicates` | Duplicate sets, for you to merge in Zotero |
-| `export_markdown` | Writes items as Markdown (with full text, annotations and images) into a local folder, so a large library doesn't have to pass through the chat |
+| `export_markdown` | Writes items as Markdown (with full text, annotations and images) into a local folder. Existing files are kept; `overwrite: true` refreshes them and moves the old versions to `.previous/`. Returns every file written |
 | `find_pdf` | Find and attach an open-access PDF for existing items |
 | `save_webpage` | Save a web page with a full snapshot, using a hidden browser and Zotero's site translators, either as a new item or as a fresh snapshot of an existing one |
 | `attach_file` | Attach local files (PDF, EPUB, anything) to an existing item, either as a stored copy or as a linked file; files already attached are skipped |
@@ -187,6 +188,19 @@ Everything stays on your computer. The MCP server is your own Zotero on `127.0.0
 - The optional folder mailbox is **off by default**. When on, it accepts requests from anything that can write to `~/Zotero/claude-bridge/`, so leave it off unless you need it. Read-only mode applies to it too.
 - Any program running as your user on this Mac can reach the endpoint. That is the same trust level as Zotero's existing connector and local API.
 - Read-only mode: in Zotero, open Settings → Advanced → Config Editor and set `extensions.zotero-claude-bridge.readOnly` to `true`. Write tools then return an error.
+
+## For client developers: tool annotations
+
+Every tool states all four MCP hints explicitly, so a client that asks before some calls does not have to guess from tool names:
+
+| Kind | `readOnly` | `destructive` | `openWorld` | Tools |
+|---|---|---|---|---|
+| Read | true | false | false | all `search_`, `get_`, `list_`, `read_`, `library_` tools, `find_duplicates`, `recent_items`, `export_citations`, `select_in_zotero` |
+| Add | false | false | false | `add_item`, `add_note`, `create_collection`, `add_to_collection`, `attach_file`, `export_markdown` |
+| Add, using online services | false | false | true | `add_by_identifier`, `find_pdf`, `save_webpage` |
+| Change existing data | false | true | false | `update_item`, `remove_from_collection`, `set_library_guide` |
+
+`export_markdown` writes only inside its `folder` argument, so a client can grade it by that path.
 
 ## Build
 

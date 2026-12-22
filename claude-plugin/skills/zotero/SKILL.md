@@ -8,7 +8,7 @@ argument-hint: "push|save|sort|read|review|ask|cite|check|map|marks [what]"
 
 The user's Zotero library is reached through the **Claude Bridge for Zotero** plugin running inside the
 user's own Zotero app (no API key; its tools never delete anything). Its tools are `search_items`, `get_item`,
-`get_fulltext`, `library_map`, `set_library_guide`, `search_annotations`, `get_annotations`, `list_collections`, `get_collection_items`, `recent_items`,
+`read_items`, `get_fulltext`, `library_map`, `set_library_guide`, `search_annotations`, `get_annotations`, `list_collections`, `get_collection_items`, `recent_items`,
 `get_selected_items`, `library_overview`, `find_duplicates`, `export_citations`, `export_markdown`,
 `add_by_identifier`, `add_item`, `update_item`, `add_note`, `create_collection`, `add_to_collection`,
 `remove_from_collection`, `find_pdf`, `save_webpage`, `attach_file`, `get_job`, `select_in_zotero`. They are
@@ -65,8 +65,9 @@ Do not suggest turning the mailbox on unless the user asks how to do more in cha
 - Prefer `add_by_identifier` (DOI, arXiv, ISBN, PMID) over `add_item`: Zotero then fetches the real metadata
   and an open-access PDF itself. Never invent identifiers or metadata.
 - Show results as a compact table, not raw JSON. End with what changed in Zotero.
-- Large reads go to disk: use `export_markdown` and then read/grep the files, rather than pulling many full
-  texts into the conversation with `get_fulltext`.
+- Several papers: one `read_items` call, never `get_fulltext` paper by paper. Give `query` to get only the
+  relevant passages of each paper, which is usually enough, also to screen a whole collection. Full texts only
+  for the few papers that need them. `export_markdown` when the texts should stay on disk.
 - Reorganising (moving items, removing them from collections, bulk tagging) needs the user's OK on a
   shown plan first. Adding papers they asked for and creating new collections do not.
 - Duplicates are reported, never merged: merging is done by the user in Zotero's "Duplicate Items" view.
@@ -150,7 +151,8 @@ and call-for-papers pages, news, blog posts, documentation, datasheets, product 
    web snapshots are included as text and screenshots/figures are copied to `assets/`.
 3. Read `index.md`, then Read/Grep the files as needed; view images in `assets/` with Read.
 4. Tell the user where the knowledge base is, and that later questions can be answered from it
-   (re-run `read` to refresh it after changes in Zotero).
+   (after changes in Zotero, re-run `read`: new items are added, existing files are
+   kept unless you pass `overwrite: true`, which keeps the old versions in `.previous/`).
 
 ## review — literature review from the library
 
@@ -172,8 +174,8 @@ and call-for-papers pages, news, blog posts, documentation, datasheets, product 
 
 ## ask — answer from the library
 
-`/zotero ask <question>`: search (titles first, then `mode: "everything"`), read the most relevant abstracts
-and the needed passages with `get_fulltext` (use `offset`) or the local knowledge base if it exists, then
+`/zotero ask <question>`: search (titles first, then `mode: "everything"`), then `read_items` with the question's key
+words as `query` over the best hits (or a collection) or the local knowledge base if it exists, then
 answer citing item keys and pages. Say clearly when the library does not cover something.
 
 ## cite — bibliography for a manuscript
