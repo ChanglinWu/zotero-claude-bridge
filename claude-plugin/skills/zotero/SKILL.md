@@ -36,13 +36,18 @@ Go down this list only as far as the task needs. Each step costs more than the o
 | Counts, "in A but not in B", missing PDFs, anything over the whole library | `query`: one SQL SELECT on a read-only copy, answered as a table |
 | Candidate papers on a topic | `search_items` inside a collection key; `mode: "everything"` if titles are not enough |
 | What the user found important | `search_annotations`: their own highlights and comments |
-| The relevant passages of many papers | `read_items` with `query`: one call for all of them, also for a whole collection |
+| Where many papers speak about something | `read_items` with `queries`: the sentences that hold the words, each with a passage number (`P12`) and page; one call for all papers, also for a whole collection |
+| The surroundings of a sentence | `read_items` with `passages: ["KEY:P11-P13"]`: those passages in full |
 | The full text of a few papers | `read_items` without `query` (one call, shared size limit); `get_fulltext` to page through one |
 | Text that should stay on disk | `export_markdown` |
 
 - One `read_items` call for several papers, never `get_fulltext` paper by paper.
-- A passage `query` is 2–4 words that occur together in the text, one query per question. When it misses,
-  ask again with other words; read full texts only for the one or two papers that still need it.
+- A query is 2–4 words that occur together in the text. Give the synonyms, the abbreviation and the other
+  language as further `queries` in the same call (`["boundary conductance MW", "TBC MW", "界面热导"]`): a paper
+  often defines a term once and uses the abbreviation afterwards. When it misses, ask again with other words;
+  read full texts only for the one or two papers that still need it.
+- A sentence is not its context. Before a number, a condition or a "not" goes into the answer, read the
+  passages around it (`passages`) and check what it refers to: sample, temperature, unit, with or without.
 - **Screen by content, not by tags.** Use collections, title and full-text search, passages and the user's
   highlights. Tags are hints at best: many come from publishers' websites or from keyword rules, so they
   miss papers and mislabel others. Never drop a paper because a tag is missing.
@@ -94,7 +99,8 @@ cookie banner). Offer a short `add_note` with the key facts (dates, fees, deadli
 ## ask: answer from the library
 
 `/zotero ask <question>`: find candidates (`search_items` in the fitting collections, `search_annotations`),
-then one `read_items` call with the question's key words as `query`. Answer with item keys and pages, keep
+then one `read_items` call with the question's key words and their synonyms as `queries`, then the
+passages around the sentences the answer rests on. Answer with item keys and pages, keep
 the user's own comments apart from the papers' words, and say plainly what the library does not cover.
 
 ## read: local knowledge base

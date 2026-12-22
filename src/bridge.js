@@ -813,15 +813,25 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return out;
   }
 
-  function rankPassages(passages, terms, allowLoose) {
+  // Which of the words occur in a text. Short words only as whole words, so that "InP" does not match "input"
+  function termMatcher(terms) {
     const tightTerms = terms.map((t) => t.replace(/[\s-]+/g, ""));
-    const hits = passages.map((p, i) => {
-      const plain = foldText(p.text);
+    const whole = terms.map((t) => (/^[a-z0-9]{1,3}$/.test(t) ? new RegExp(`(?<![a-z0-9])${t}(?![a-z0-9])`) : null));
+    return (text) => {
+      const plain = foldText(text);
       const tight = plain.replace(/[\s-]+/g, "");
-      // short words only as whole words, so that "InP" does not match "input"
-      const has = terms.map((t, j) => (/^[a-z0-9]{1,3}$/.test(t)
-        ? new RegExp(`(?<![a-z0-9])${t}(?![a-z0-9])`).test(plain)
-        : plain.includes(t) || tight.includes(tightTerms[j])));
+      return terms.map((t, j) => (whole[j] ? whole[j].test(plain) : plain.includes(t) || tight.includes(tightTerms[j])));
+    };
+  }
+
+  function sentencesOf(text) {
+    return text.split(/(?<=[.!?])\s+(?=\p{Lu})|(?<=[。！？；])/u).map((x) => x.trim()).filter(Boolean);
+  }
+
+  function rankPassages(passages, terms, allowLoose) {
+    const match = termMatcher(terms);
+    const hits = passages.map((p, i) => {
+      const has = match(p.text);
       return { ...p, i, has, n: has.filter(Boolean).length };
     });
     const weight = terms.map((_, j) => Math.log(1 + hits.length / (1 + hits.filter((h) => h.has[j]).length)) + 0.2);
@@ -838,9 +848,210 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         loose = true;
       }
     }
-    for (const h of good) h.score = h.has.reduce((sum, x, j) => sum + (x ? weight[j] : 0), 0) + h.n;
+    // Among passages with the same words, the one that has them in a single sentence says more than one
+    // that has them scattered (titles, keyword lists, introductions), and a sentence with a figure in it
+    // more than one without.
+    for (const h of good) {
+      let together = 0;
+      let figure = false;
+      for (const part of sentencesOf(h.text)) {
+        const k = match(part).filter(Boolean).length;
+        if (k > together || (k === together && k && !figure)) {
+          figure = (k > together ? false : figure) || /(?<![\w.])\d+\.\d|(?<![\w.])\d{2,}(?![\d\]])/.test(part);
+          together = k;
+        }
+      }
+      h.score = h.has.reduce((sum, x, j) => sum + (x ? weight[j] : 0), 0) + h.n + together / terms.length + (figure ? 0.3 : 0);
+    }
     good.sort((x, y) => y.score - x.score || x.i - y.i);
     return { good, loose, missing: terms.filter((_, j) => !hits.some((h) => h.has[j])) };
+  }
+
+  // Several queries (synonyms, another language) are ranked one by one and merged in turns, so that
+  // the best passage of every query comes first.
+  function rankGroups(passages, groups, allowLoose) {
+    const ranked = groups.map((terms) => rankPassages(passages, terms, allowLoose));
+    const seen = new Map();
+    const good = [];
+    for (let r = 0; ; r++) {
+      let any = false;
+      for (const g of ranked) {
+        const p = g.good[r];
+        if (!p) continue;
+        any = true;
+        const old = seen.get(p.i);
+        if (old) old.score = Math.max(old.score, p.score);
+        else {
+          const x = { page: p.page, text: p.text, i: p.i, score: p.score };
+          seen.set(p.i, x);
+          good.push(x);
+        }
+      }
+      if (!any) break;
+    }
+    const withHits = ranked.filter((g) => g.good.length);
+    const all = [...new Set(groups.flat())];
+    const missing = all.filter((t) => ranked.every((g, k) => !groups[k].includes(t) || g.missing.includes(t)));
+    return {
+      good,
+      loose: withHits.length > 0 && withHits.every((g) => g.loose),
+      missing,
+      score: withHits.length ? Math.max(...withHits.map((g) => g.good[0].score)) + 0.5 * (withHits.length - 1) : 0,
+    };
+  }
+
+  function clipAround(text, terms, width) {
+    if (text.length <= width) return text;
+    const low = text.toLowerCase();
+    let at = -1;
+    for (const t of terms) {
+      const k = low.indexOf(t);
+      if (k >= 0 && (at < 0 || k < at)) at = k;
+    }
+    const from = Math.max(0, Math.min(at < 0 ? 0 : at - Math.floor(width / 3), text.length - width));
+    return (from ? "…" : "") + text.slice(from, from + width).trim() + (from + width < text.length ? "…" : "");
+  }
+
+  // The sentence of a passage that holds the words (two when the words are split between them)
+  function pickSentences(text, terms, most = 2, width = 320) {
+    const match = termMatcher(terms);
+    const parts = sentencesOf(text);
+    const scored = parts.map((t, i) => {
+      const has = match(t);
+      return { t, i, has, n: has.filter(Boolean).length };
+    }).filter((x) => x.n);
+    if (!scored.length) return clipAround(text, terms, width);
+    const picked = [];
+    const covered = new Set();
+    for (let k = 0; k < most; k++) {
+      let best = null;
+      let gain = 0;
+      for (const x of scored) {
+        if (picked.includes(x)) continue;
+        const g = x.has.filter((h, j) => h && !covered.has(j)).length + x.n * 0.01;
+        if (g > gain) {
+          gain = g;
+          best = x;
+        }
+      }
+      // a second sentence only when it brings a word the first one lacks
+      if (!best || (k && gain < 1)) break;
+      picked.push(best);
+      best.has.forEach((h, j) => h && covered.add(j));
+    }
+    picked.sort((x, y) => x.i - y.i);
+    return picked.map((x, k) => (k && x.i !== picked[k - 1].i + 1 ? "… " : "") + clipAround(x.t, terms, width)).join(" ");
+  }
+
+  const passageLine = (p, text) => `P${p.i + 1}${p.page ? ` (p. ${p.page})` : ""} ${text}`;
+
+  // "ABCD2345:P11-P13" -> Map key -> [[11, 13], …]
+  function parsePassageRefs(list) {
+    const out = new Map();
+    for (const raw of list || []) {
+      const m = /^\s*([A-Za-z0-9]{8})\s*[: ]\s*P?(\d+)(?:\s*-\s*P?(\d+))?\s*$/.exec(String(raw));
+      if (!m) throw new Error(`Cannot read "${raw}": write passages like "ABCD2345:P11-P13"`);
+      const from = Number(m[2]);
+      const to = Math.max(from, Number(m[3] || m[2]));
+      if (from < 1 || to - from > 40) throw new Error(`"${raw}": at most 41 passages at a time, counted from P1`);
+      const key = m[1].toUpperCase();
+      out.set(key, [...(out.get(key) || []), [from, to]]);
+    }
+    return out;
+  }
+
+  // docs: [{ key, head, text, note(extra), abstract }]. Returns the lines of the answer.
+  function screenDocs(docs, groups, o) {
+    const out = [];
+    const all = [...new Set(groups.flat())];
+    const sentences = o.detail !== "passages";
+    const nothing = [];
+    const hits = [];
+    for (const d of docs) {
+      const r = rankGroups(passagesOf(d.text), groups, o.allowLoose);
+      if (r.good.length) hits.push({ d, ...r });
+      else nothing.push(d);
+    }
+    hits.sort((x, y) => y.score - x.score);
+    for (const h of hits) {
+      h.pick = [];
+      for (const p of h.good) p.show = sentences ? pickSentences(p.text, all) : p.text;
+    }
+    // first the best passage of every paper, then the second best, … until the limit is reached
+    let used = hits.reduce((n, h) => n + h.d.head.length + 60, 0);
+    fill: for (let round = 0; round < o.per; round++) {
+      for (const h of hits) {
+        const p = h.good[round];
+        if (!p) continue;
+        if (used + p.show.length + 16 > o.max) break fill;
+        h.pick.push(p);
+        used += p.show.length + 16;
+      }
+    }
+    const shown = hits.filter((h) => h.pick.length);
+    const unshown = hits.filter((h) => !h.pick.length).map((h) => h.d.key);
+    for (const h of shown) {
+      out.push(h.d.head);
+      out.push(h.d.note(`${h.pick.length} of ${h.good.length} matching passages` +
+        (h.loose ? "; no passage has most of the words together, so these have the most" : "") +
+        (h.missing.length ? `; not in this text: ${h.missing.join(", ")}` : "")));
+      h.pick.sort((x, y) => x.i - y.i);
+      for (const p of h.pick) out.push(passageLine(p, p.show));
+      out.push("");
+    }
+    if (unshown.length) out.push(`Matched, but left out by max_chars: ${unshown.join(" ")}`);
+    // Papers the caller named but where the words do not occur: say what the paper is about, so that
+    // other words can be tried, instead of nothing
+    const overview = o.allowLoose ? nothing.slice(0, 10) : [];
+    for (const d of overview) {
+      const ps = passagesOf(d.text);
+      const from = Math.floor(ps.length * 0.6);
+      const k = ps.findLastIndex((p, i) => i >= from && /\b(conclusions?|in summary|summary|concluding)\b|结论|总结/i.test(p.text));
+      const bits = [];
+      if (d.abstract) bits.push("Abstract: " + clipAround(d.abstract.replace(/\s+/g, " "), [], 400));
+      if (k >= 0) bits.push(passageLine({ i: k, page: ps[k].page }, clipAround(ps[k].text, ["conclusion", "summary", "结论"], 400)));
+      if (!bits.length || used + bits.join("").length > o.max) continue;
+      used += bits.join("").length + d.head.length;
+      out.push(d.head, d.note(`none of the words occur in ${ps.length} passages; overview instead`), ...bits, "");
+      d.overview = true;
+    }
+    const silent = nothing.filter((d) => !d.overview).map((d) => d.key);
+    if (silent.length) {
+      out.push(`No matching passage: ${silent.join(" ")}` +
+        (groups.some((g) => g.length > 3) ? " (try 2–3 words that occur together, and synonyms as further queries)" : ""));
+    }
+    out.unshift(
+      `${sentences ? "Sentences" : "Passages"} for: ${groups.map((g) => g.join(" | ")).join("  +  ")} ` +
+        `(${shown.length} of ${docs.length} papers, best match first)` +
+        (sentences && shown.length
+          ? `. Each line: passage number, page, the sentences that hold the words. Read around one with passages ` +
+            `["${shown[0].d.key}:P${Math.max(1, shown[0].pick[0].i)}-P${shown[0].pick[0].i + 2}"].`
+          : ""),
+      "");
+    return out;
+  }
+
+  function expandDocs(docs, refs, max) {
+    const out = [];
+    let used = 0;
+    let cut = false;
+    for (const d of docs) {
+      const ps = passagesOf(d.text);
+      const want = new Set();
+      for (const [from, to] of refs.get(d.key) || []) for (let n = from; n <= Math.min(to, ps.length); n++) want.add(n - 1);
+      out.push(d.head, d.note(`${want.size} of ${ps.length} passages`));
+      for (const i of [...want].sort((x, y) => x - y)) {
+        if (used + ps[i].text.length > max) {
+          cut = true;
+          break;
+        }
+        used += ps[i].text.length + 12;
+        out.push(passageLine({ i, page: ps[i].page }, ps[i].text));
+      }
+      out.push("");
+    }
+    if (cut) out.push("Stopped at max_chars; ask for fewer passages or raise it.");
+    return out;
   }
 
   // Share a character budget: short texts are given whole, long ones share the rest equally
@@ -1713,10 +1924,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       title: "Read several papers at once",
       description:
         "Read the text of many papers in ONE call, within one total size limit. Prefer this to calling " +
-        "get_fulltext once per paper. With query, only the passages that match best are returned for each paper " +
-        "(with page numbers where known), which is usually enough and far shorter; a collection can be screened " +
-        "this way. Without query, the full text is returned, the limit being shared between the papers. " +
-        "Reference lists are left out and the omission is stated.",
+        "get_fulltext once per paper. Work in steps, cheapest first: (1) with query or queries, each paper answers " +
+        "with the sentences that hold the words, each with its passage number (P12) and page, which is often " +
+        "enough; a collection can be screened this way. (2) passages [\"KEY:P11-P13\"] returns those passages in " +
+        "full, to read around a sentence before drawing a conclusion from it. (3) Without query, the full text " +
+        "is returned, the limit being shared between the papers. Reference lists are left out and the omission is stated.",
       annotations: READ,
       inputSchema: {
         type: "object",
@@ -1728,6 +1940,24 @@ https://github.com/ChanglinWu/zotero-claude-bridge
             description: "Return only passages about this: 2–4 words that occur together in the text (e.g. " +
               "\"boundary conductance MW\"); use \"quotes\" for a phrase. Ask again with other words rather than " +
               "reading full texts",
+          },
+          queries: {
+            type: "array",
+            items: { type: "string" },
+            description: "Several such queries at once, e.g. synonyms or the same in another language " +
+              "([\"boundary conductance\", \"interfacial thermal resistance\", \"界面热导\"]). A passage counts if it " +
+              "matches any of them",
+          },
+          detail: {
+            type: "string",
+            enum: ["sentences", "passages"],
+            default: "sentences",
+            description: "With query: only the sentences that hold the words, or the whole passages (about 700 chars each)",
+          },
+          passages: {
+            type: "array",
+            items: { type: "string" },
+            description: "Read these passages in full, by the numbers a query returned: [\"ABCD2345:P11-P13\", \"EFGH6789:P4\"]",
           },
           max_chars: { type: "integer", default: 50000, description: "Total size of the answer, at most 180000" },
           passages_per_item: { type: "integer", default: 4, description: "With query: the most passages per paper" },
@@ -1742,14 +1972,15 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const libraryID = getLibraryID(a);
         const errors = [];
         let items = [];
-        for (const k of a.keys || []) {
+        const refs = parsePassageRefs(a.passages);
+        for (const k of refs.size ? refs.keys() : a.keys || []) {
           try {
             items.push(await getItemByKey(libraryID, k));
           } catch (e) {
             errors.push(String(e.message || e));
           }
         }
-        if (a.collection) {
+        if (a.collection && !refs.size) {
           const col = await resolveCollection(libraryID, a.collection, false);
           let ids = col.getChildItems(true, false);
           for (const sub of col.getDescendents(false, "collection")) {
@@ -1763,10 +1994,15 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const skip = Math.max(0, a.skip || 0);
         items = items.slice(skip, skip + Math.min(Math.max(a.limit || 50, 1), 200));
         const max = Math.min(Math.max(a.max_chars || 50000, 1000), 180000);
-        const terms = queryTerms(a.query);
-        if (a.query && !terms.length) throw new Error("query has no usable words");
+        const asked = [a.query, ...(Array.isArray(a.queries) ? a.queries : a.queries ? [a.queries] : [])].filter(Boolean);
+        const groups = asked.map(queryTerms).filter((g) => g.length).slice(0, 8);
+        if (asked.length && !groups.length) throw new Error("query has no usable words");
+        // a sentence instead of search words must not silently return whole papers
+        if (a.question && !groups.length && !refs.size) {
+          throw new Error("question alone is not used: give query or queries, 2–4 words each that occur together in the text");
+        }
         const offset = Math.max(0, a.offset || 0);
-        if (offset && (terms.length || items.length > 1)) throw new Error("offset works with a single key and no query");
+        if (offset && (groups.length || refs.size || items.length > 1)) throw new Error("offset works with a single key and no query");
 
         const docs = [];
         const noText = [];
@@ -1776,6 +2012,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           const main = await mainText(item);
           const by = top.isRegularItem() ? [creatorNames(top)[0], year(top)].filter(Boolean).join(" ") : "";
           const d = { key: item.key, head: `## ${item.key} | ${by} | ${field(top, "title") || field(item, "title")}`, att: main.att };
+          d.abstract = top.isRegularItem() ? field(top, "abstractNote") : "";
           if (main.text) {
             const r = a.include_references ? { body: main.text, cut: 0 } : splitReferences(main.text);
             d.text = r.body.trim();
@@ -1798,50 +2035,22 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           const bits = [extra];
           if (d.abstractOnly) bits.push("abstract only, no full text");
           if (d.cut) bits.push(`reference list omitted, ${d.cut} chars`);
-          if (d.others && d.others.length && !terms.length) {
+          if (d.others && d.others.length && !groups.length && !refs.size) {
             bits.push("other files: " + d.others.slice(0, 5).map((x) => `${x.key} ${field(x, "title")}`).join(", "));
           }
           return `[${bits.filter(Boolean).join("; ")}]`;
         };
-        if (terms.length) {
-          const nothing = [];
-          const hits = [];
-          for (const d of docs) {
-            const r = rankPassages(passagesOf(d.text), terms, !a.collection);
-            if (r.good.length) hits.push({ d, ...r });
-            else nothing.push(d.key);
-          }
-          hits.sort((x, y) => y.good[0].score - x.good[0].score);
-          const per = Math.min(Math.max(a.passages_per_item || 4, 1), 30);
-          // first the best passage of every paper, then the second best, … until the limit is reached
-          let used = hits.reduce((n, h) => n + h.d.head.length + 60, 0);
-          for (const h of hits) h.pick = [];
-          fill: for (let round = 0; round < per; round++) {
-            for (const h of hits) {
-              const p = h.good[round];
-              if (!p) continue;
-              if (used + p.text.length + 12 > max) break fill;
-              h.pick.push(p);
-              used += p.text.length + 12;
-            }
-          }
-          const shown = hits.filter((h) => h.pick.length);
-          const unshown = hits.filter((h) => !h.pick.length).map((h) => h.d.key);
-          for (const h of shown) {
-            out.push(h.d.head);
-            out.push(info(h.d, `${h.pick.length} of ${h.good.length} matching passages` +
-              (h.loose ? "; no passage has most of the words together, so these have the most" : "") +
-              (h.missing.length ? `; not in this text: ${h.missing.join(", ")}` : "")));
-            h.pick.sort((x, y) => x.i - y.i);
-            for (const p of h.pick) out.push(`${p.page ? `(p. ${p.page}) ` : "- "}${p.text}`);
-            out.push("");
-          }
-          if (unshown.length) out.push(`Matched, but left out by max_chars: ${unshown.join(" ")}`);
-          if (nothing.length) {
-            out.push(`No matching passage: ${nothing.join(" ")}` +
-              (terms.length > 3 ? " (try 2–3 words that occur together, one query per question)" : ""));
-          }
-          out.unshift(`Passages for: ${terms.join(" | ")} (${shown.length} of ${docs.length} papers, best match first)`, "");
+        for (const d of docs) d.note = (extra) => info(d, extra);
+        if (refs.size) {
+          out.push(...expandDocs(docs, refs, max));
+        } else if (groups.length) {
+          const full = a.detail === "passages";
+          out.push(...screenDocs(docs, groups, {
+            detail: full ? "passages" : "sentences",
+            allowLoose: !a.collection,
+            per: Math.min(Math.max(a.passages_per_item || 4, 1), 30),
+            max,
+          }));
         } else {
           const share = shareBudget(docs.map((d) => Math.max(0, d.text.length - offset)), max);
           docs.forEach((d, i) => {

@@ -177,7 +177,7 @@ Batch changes can be turned off with `extensions.zotero-claude-bridge.batch` = `
 |---|---|
 | `search_items` | Quick search (title/author/year, all fields, or everything including PDF full text); filter by collection, tag or type |
 | `get_item` | All metadata, abstract, notes, attachments (with local PDF paths), collections |
-| `read_items` | **Read many papers in one call**, within one total size limit. With `query` it returns only the best matching passages of each paper (with page numbers where known), so a whole collection can be screened at once. Reference lists are left out |
+| `read_items` | **Read many papers in one call**, within one total size limit. With `query` or several `queries` (synonyms, another language) each paper answers with the sentences that hold the words, numbered by passage (`P12`) and page, so a whole collection can be screened at once; `passages: ["KEY:P11-P13"]` then returns the surroundings in full. Reference lists are left out |
 | `get_fulltext` | Text of one PDF/EPUB, paged; indexes the file first if needed |
 | `library_map` | **Call first.** Your own guide to the library plus a compact live collection tree with keys, so an agent does not have to list everything in every session |
 | `set_library_guide` | Save that guide as a Zotero note (tag `zotero-map`) |
