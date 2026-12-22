@@ -50,7 +50,7 @@ There are two parts:
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 29 tools |
+| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 34 tools |
 | **Claude Code plugin** `zotero` | in Claude Code | the [`/zotero` skill](claude-plugin/skills/zotero/SKILL.md) and the MCP connection |
 
 ## Quick start
@@ -138,6 +138,16 @@ Listing hundreds of collections in every new session is slow to read and costs t
 
 `search_annotations` then uses your own highlights as a first screen: "what did I mark in red about thermal resistance?" searches every PDF you have annotated at once.
 
+## Bulk work: query and batches
+
+Three things make work on the whole library cheap and safe:
+
+- **`query` runs SQL on a copy, never on your library.** The plugin copies the visible part of the library into a small separate database with a simple schema (`items`, `tags`, `collections`, `item_collections`, `notes`, `annotations`…). An agent can write any SELECT, such as counts, "in A but not in B", or items without a PDF, and gets a compact table back. Nothing a query does can reach Zotero's own database. SQLite is built into Zotero, so there is nothing to install.
+- **Batches are planned first.** `batch_plan` takes a list of operations (add or remove tags, add to or remove from collections, set fields, merge duplicates) and changes nothing: it returns what would change and a `plan_id`. `batch_apply_additions` applies plans that only add tags or collection memberships. Everything else needs `batch_apply_changes`, which backs up the database first. Each run is logged, and `batch_undo` reverts it. Merged copies go to Zotero's trash; nothing is ever deleted for good.
+- **`no-agent` keeps items private.** Give an item the tag `no-agent` in Zotero and no tool returns it, its notes, attachments or annotations, and it is left out of the query copy.
+
+Batch changes can be turned off with `extensions.zotero-claude-bridge.batch` = `false` in Zotero's Config Editor.
+
 ## Tools
 
 | Tool | What it does |
@@ -161,7 +171,11 @@ Listing hundreds of collections in every new session is slow to read and costs t
 | `add_note` | Add a Markdown note to an item, or a standalone note |
 | `create_collection` / `add_to_collection` / `remove_from_collection` | Organise items; removing only takes an item out of one collection |
 | `library_overview` | Counts by type, unfiled items, items without a PDF, duplicate sets, retracted papers, collection tree, top tags |
-| `find_duplicates` | Duplicate sets, for you to merge in Zotero |
+| `find_duplicates` | Duplicate sets; with `mergeable: true`, the sets that are safe to merge, ready for a batch |
+| `query` | One read-only SQL SELECT over a copy of the library; returns a compact table |
+| `batch_plan` | Plan many changes at once; changes nothing, returns a summary and a `plan_id` |
+| `batch_apply_additions` / `batch_apply_changes` | Apply a plan: additions only, or any plan (with a database backup first) |
+| `batch_undo` | Undo an applied batch (merges excepted) |
 | `export_markdown` | Writes items as Markdown (with full text, annotations and images) into a local folder. Existing files are kept; `overwrite: true` refreshes them and moves the old versions to `.previous/`. Returns every file written |
 | `find_pdf` | Find and attach an open-access PDF for existing items |
 | `save_webpage` | Save a web page with a full snapshot, using a hidden browser and Zotero's site translators, either as a new item or as a fresh snapshot of an existing one |
@@ -169,7 +183,7 @@ Listing hundreds of collections in every new session is slow to read and costs t
 | `get_job` | Get the result of a call that ran longer than 45 s (large imports keep running in Zotero) |
 | `select_in_zotero` | Show an item in the Zotero window |
 
-The plugin never deletes or trashes anything.
+The plugin never deletes anything for good. The only thing that reaches Zotero's trash is the copies of duplicates you merge through a batch, which you approve first.
 
 Example prompts in Claude Code:
 
@@ -187,6 +201,8 @@ Everything stays on your computer. The MCP server is your own Zotero on `127.0.0
 - The plugin only listens on localhost. Zotero rejects requests whose `Host` header is not local, which blocks DNS rebinding, and requests from web pages. The plugin also refuses any request that has an `Origin` header.
 - The optional folder mailbox is **off by default**. When on, it accepts requests from anything that can write to `~/Zotero/claude-bridge/`, so leave it off unless you need it. Read-only mode applies to it too.
 - Any program running as your user on this Mac can reach the endpoint. That is the same trust level as Zotero's existing connector and local API.
+- Private items: tag them `no-agent` in Zotero. They are filtered out of every tool's results and of the query copy. This is a filter inside the plugin, not encryption: anything with direct access to your Zotero data folder can still read them.
+- The query copy is a temporary file in Zotero's temp folder, rebuilt after changes and removed when Zotero closes.
 - Read-only mode: in Zotero, open Settings → Advanced → Config Editor and set `extensions.zotero-claude-bridge.readOnly` to `true`. Write tools then return an error.
 
 ## For client developers: tool annotations
@@ -195,10 +211,10 @@ Every tool states all four MCP hints explicitly, so a client that asks before so
 
 | Kind | `readOnly` | `destructive` | `openWorld` | Tools |
 |---|---|---|---|---|
-| Read | true | false | false | all `search_`, `get_`, `list_`, `read_`, `library_` tools, `find_duplicates`, `recent_items`, `export_citations`, `select_in_zotero` |
-| Add | false | false | false | `add_item`, `add_note`, `create_collection`, `add_to_collection`, `attach_file`, `export_markdown` |
+| Read | true | false | false | all `search_`, `get_`, `list_`, `read_`, `library_` tools, `query`, `batch_plan`, `find_duplicates`, `recent_items`, `export_citations`, `select_in_zotero` |
+| Add | false | false | false | `add_item`, `add_note`, `create_collection`, `add_to_collection`, `attach_file`, `export_markdown`, `batch_apply_additions` |
 | Add, using online services | false | false | true | `add_by_identifier`, `find_pdf`, `save_webpage` |
-| Change existing data | false | true | false | `update_item`, `remove_from_collection`, `set_library_guide` |
+| Change existing data | false | true | false | `update_item`, `remove_from_collection`, `set_library_guide`, `batch_apply_changes`, `batch_undo` |
 
 `export_markdown` writes only inside its `folder` argument, so a client can grade it by that path.
 
@@ -240,6 +256,8 @@ The source is plain JavaScript with no build step: `bootstrap.js` and `src/bridg
 **Claude Code 和聊天的区别**：请在 Claude Code 里使用，也就是命令行或桌面版的 Code 标签页，这里可以把文献存进 Zotero，也能和文献库交互。在聊天页面（桌面版聊天、claude.ai）里，Claude 无法像在 Claude Code 里那样直接保存和交互，所以 skill 只用来检索文献：它会列出文献和 DOI，并给出可以拿到 Claude Code 里运行的 `/zotero push …` 命令。skill 不会去操作屏幕。另外还有一个可选的文件夹中转功能（`extensions.zotero-claude-bridge.mailbox`），默认关闭，详见英文部分。
 
 **大型文献库**：`library_map` 一次返回你写的整理说明（Zotero 里带 `zotero-map` 标签的笔记）和精简的实时分类树，agent 不用每次重新列出全部分类。`search_annotations` 可以跨文献搜索你的高亮、下划线和评论，按关键词、颜色、分类或日期筛选。对应命令是 `/zotero map` 和 `/zotero marks`。
+
+**批量处理**：`query` 在文献库的一份只读副本上运行 SQL（不需要另装数据库），用来统计、比对和筛查，不会碰到 Zotero 自己的数据库。批量改动先用 `batch_plan` 预览，再执行：只增加标签或分类的用 `batch_apply_additions`，其他的用 `batch_apply_changes`，执行前会先备份。`batch_undo` 可以整批撤回，合并重复除外。给条目打上 `no-agent` 标签后，所有工具都不会返回它。
 
 **单独使用 skill**：skill 只有一个文件 [`SKILL.md`](claude-plugin/skills/zotero/SKILL.md)，欢迎阅读、fork 或改成适合你自己的工作流。不装 Claude Code 插件也能用：把它放到 `~/.claude/skills/zotero/`，再用 `claude mcp add` 连接 Zotero（命令见上方英文部分）。个人偏好，比如默认分类，写在你自己的 `~/.claude/CLAUDE.md` 里。
 

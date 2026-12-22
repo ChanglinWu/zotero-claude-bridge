@@ -72,6 +72,9 @@ Zotero.ClaudeBridge = new function () {
     if (mailboxObserver) Zotero.Prefs.unregisterObserver(mailboxObserver);
     mailboxObserver = null;
     mailboxRunning = false;
+    if (snapObserver) Zotero.Notifier.unregisterObserver(snapObserver);
+    snapObserver = null;
+    closeSnapshot().catch(() => {});
   };
 
   // ---------------------------------------------------------------------------
@@ -301,7 +304,9 @@ https://github.com/ChanglinWu/zotero-claude-bridge
               "arXiv ID, ISBN or PMID (Zotero fetches the full metadata and open-access PDF " +
               "itself); fall back to add_item only when no identifier exists. Pass a collection " +
               "name to file it. To read several papers, use read_items once (with query for just the relevant " +
-              "passages) instead of calling get_fulltext repeatedly; export_markdown puts texts in a local folder. Nothing is ever deleted. " +
+              "passages) instead of calling get_fulltext repeatedly; export_markdown puts texts in a local folder. " +
+              "For counts, comparisons and screening over the whole library use query (SQL on a read-only copy). " +
+              "For many changes at once use batch_plan, then batch_apply_additions or batch_apply_changes. Nothing is ever deleted. " +
               "Item keys are 8-character IDs like 'ABCD2345'.",
           });
         }
@@ -392,6 +397,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       );
     }
     try {
+      await refreshHidden();
       const result = await tool.run(args || {});
       let text = typeof result === "string" ? result : JSON.stringify(result, null, 1);
       if (text.length > MAX_TEXT) {
@@ -442,7 +448,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         if (item) break;
       }
     }
-    if (!item) throw new Error("No item with key " + key);
+    if (!item || hid.has(item.id)) throw new Error("No item with key " + key);
     await item.loadAllData();
     return item;
   }
@@ -500,12 +506,12 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     const seen = new Set();
     const out = [];
     for (let item of items) {
-      if (!item) continue;
+      if (!item || hid.has(item.id)) continue;
       if (!item.isTopLevelItem()) {
         item = Zotero.Items.get(item.parentItemID);
         if (!item) continue;
       }
-      if (item.deleted || seen.has(item.id)) continue;
+      if (item.deleted || seen.has(item.id) || hid.has(item.id)) continue;
       if (item.isAnnotation && item.isAnnotation()) continue;
       seen.add(item.id);
       out.push(item);
@@ -771,7 +777,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
 
   // Best text of an item: Zotero's main attachment first; other files are only named
   async function mainText(item) {
-    const list = item.isAttachment() ? [item] : item.isRegularItem() ? await item.getBestAttachments() : [];
+    const list = item.isAttachment() ? [item] : item.isRegularItem() ? (await item.getBestAttachments()).filter(vis) : [];
     for (const att of list) {
       if (!att || att.deleted || !att.isFileAttachment()) continue;
       const text = await attachmentText(att, true);
@@ -836,6 +842,446 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       left -= share[i];
     });
     return share;
+  }
+
+  // ----- no-agent: items the user keeps away from agents -----
+
+  const HIDE_TAG = "no-agent";
+  let hid = new Set(); // ids of tagged items and of their attachments, notes and annotations
+  const vis = (i) => !!i && !hid.has(i.id);
+
+  async function refreshHidden() {
+    const tagged = "(SELECT itemID FROM itemTags JOIN tags USING (tagID) WHERE name=? COLLATE NOCASE)";
+    const kids = `(SELECT itemID FROM itemAttachments WHERE parentItemID IN ${tagged} ` +
+      `UNION SELECT itemID FROM itemNotes WHERE parentItemID IN ${tagged})`;
+    const ids = await Zotero.DB.columnQueryAsync(
+      `SELECT itemID FROM ${tagged} UNION SELECT itemID FROM ${kids} ` +
+      `UNION SELECT itemID FROM itemAnnotations WHERE parentItemID IN ${tagged} OR parentItemID IN ${kids}`,
+      new Array(6).fill(HIDE_TAG)
+    );
+    hid = new Set(ids);
+  }
+
+  function chromeUtils() {
+    return typeof ChromeUtils !== "undefined" ? ChromeUtils : Zotero.getMainWindow().ChromeUtils;
+  }
+
+  // ----- query snapshot: SQL never runs on Zotero's own database -----
+
+  const SNAP = Zotero.ClaudeBridgeSnapshot;
+  let snap = null; // { conn, path, built }
+  let snapDirty = true;
+  let snapObserver = null;
+  let snapQueue = Promise.resolve();
+
+  function snapPath() {
+    return pu().join(Zotero.getTempDirectory().path, "claude-bridge-query.sqlite");
+  }
+
+  async function closeSnapshot() {
+    const old = snap;
+    snap = null;
+    if (old) {
+      try {
+        await old.conn.close();
+      } catch (e) { /* ignore */ }
+    }
+    await io().remove(snapPath(), { ignoreAbsent: true });
+  }
+
+  async function snapshotConn() {
+    if (!snapObserver) {
+      snapObserver = Zotero.Notifier.registerObserver(
+        { notify: () => { snapDirty = true; } },
+        ["item", "collection", "collection-item", "item-tag", "tag", "trash"], "claudeBridgeSnapshot");
+    }
+    if (snap && !snapDirty && Date.now() - snap.built < 600000) return snap.conn;
+    await closeSnapshot();
+    snapDirty = false;
+    const data = await SNAP.build(
+      async (sql, params) => (await Zotero.DB.queryAsync(sql, params || [])) || [],
+      Zotero.Libraries.userLibraryID, hid, htmlToText);
+    const Sqlite = Zotero.DB.Sqlite ||
+      chromeUtils().importESModule("resource://gre/modules/Sqlite.sys.mjs").Sqlite;
+    const conn = await Sqlite.openConnection({ path: snapPath() });
+    try {
+      await conn.execute("PRAGMA journal_mode=OFF");
+      await conn.execute("PRAGMA synchronous=OFF");
+      await conn.executeTransaction(async () => {
+        for (const [name, columns] of SNAP.SCHEMA) {
+          await conn.execute(`CREATE TABLE ${name} (${columns})`);
+          const n = columns.split(",").length;
+          const rows = data[name];
+          const per = Math.floor(900 / n);
+          const one = "(" + new Array(n).fill("?").join(",") + ")";
+          for (let i = 0; i < rows.length; i += per) {
+            const chunk = rows.slice(i, i + per);
+            await conn.execute(`INSERT OR IGNORE INTO ${name} VALUES ` + new Array(chunk.length).fill(one).join(","),
+              [].concat(...chunk));
+          }
+        }
+        for (const sql of SNAP.INDEXES) await conn.execute(sql);
+      });
+    } catch (e) {
+      await conn.close();
+      throw e;
+    }
+    snap = { conn, built: Date.now() };
+    return conn;
+  }
+
+  // Runs one SELECT on the snapshot. CREATE VIEW accepts nothing but a SELECT, so SQLite itself
+  // refuses anything that writes; and the snapshot is a separate database in any case.
+  function runQuery(sql, limit) {
+    const job = snapQueue.then(async () => {
+      sql = SNAP.checkSQL(sql);
+      const conn = await snapshotConn();
+      await conn.execute("DROP VIEW IF EXISTS temp.q_");
+      let timer;
+      let stopped = false;
+      // Mozilla's wrapper refuses any LIKE without bound parameters (a lint for its own code);
+      // the layer below it runs the statement as written
+      const raw = conn._connectionData && conn._connectionData.execute
+        ? (q) => conn._connectionData.execute(q) : (q) => conn.execute(q);
+      try {
+        await raw("CREATE TEMP VIEW q_ AS " + sql + "\n");
+        const columns = (await conn.execute("SELECT name FROM pragma_table_info('q_')"))
+          .map((r) => r.getResultByIndex(0));
+        timer = setTimeoutCompat(() => {
+          stopped = true;
+          conn.interrupt();
+        }, 20000);
+        const got = await conn.execute(`SELECT * FROM temp.q_ LIMIT ${limit + 1}`);
+        if (stopped) throw new Error("interrupted");
+        const rows = got.slice(0, limit).map((r) => columns.map((_, i) => r.getResultByIndex(i)));
+        return { columns, rows, more: got.length > limit };
+      } catch (e) {
+        const m = String(e && e.message || e);
+        throw new Error(stopped || /interrupt/i.test(m) ? "Query stopped after 20 s. Narrow it down."
+          : "SQL error: " + m.replace("Error(s) encountered during statement execution: ", ""));
+      } finally {
+        clearTimeoutCompat(timer);
+        await conn.execute("DROP VIEW IF EXISTS temp.q_").catch(() => {});
+      }
+    });
+    snapQueue = job.catch(() => {});
+    return job;
+  }
+
+  // ----- batch changes: plan first, then apply, with a journal for undo -----
+
+  const PREF_BATCH = "extensions.zotero-claude-bridge.batch";
+  const plans = new Map();
+  let lastBackup = 0;
+
+  const normTitle = (t) => String(t || "").replace(/<[^>]+>/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const doiOf = (i) => field(i, "DOI").trim().toLowerCase();
+
+  // Why these items must not be merged automatically, or "" if they may
+  function mergeProblem(keep, others) {
+    for (const o of others) {
+      if (o.id === keep.id) return "the same item twice";
+      if (o.libraryID !== keep.libraryID) return "different libraries";
+      if (!keep.isRegularItem() || !o.isRegularItem()) return "only regular items can be merged";
+      if (o.itemTypeID !== keep.itemTypeID) return `different item types (${keep.itemType} / ${o.itemType})`;
+      if (normTitle(field(o, "title")) !== normTitle(field(keep, "title"))) return "titles differ";
+      if (normTitle(field(keep, "title")).length < 12) return "title too short to be sure";
+      if (doiOf(o) && doiOf(keep) && doiOf(o) !== doiOf(keep)) return "DOIs differ";
+    }
+    return "";
+  }
+
+  function journalDir() {
+    return pu().join(Zotero.DataDirectory.dir, "claude-bridge-journal");
+  }
+
+  function batchOn() {
+    if (Zotero.Prefs.get(PREF_BATCH, true) === false) {
+      throw new Error("Batch changes are turned off (" + PREF_BATCH + " = false in Zotero's Config Editor).");
+    }
+  }
+
+  async function keysOf(op, warnings) {
+    let keys = [].concat(op.keys || []);
+    if (op.select) {
+      const r = await runQuery(op.select, 5000);
+      const col = Math.max(0, r.columns.indexOf("key"));
+      keys = keys.concat(r.rows.map((x) => x[col]));
+      if (r.more) warnings.push(`${op.op}: select returned more than 5000 rows; only the first 5000 are used`);
+    }
+    return [...new Set(keys.map((k) => String(k || "").trim()).filter(Boolean))];
+  }
+
+  async function makePlan(a) {
+    const libraryID = Zotero.Libraries.userLibraryID;
+    const ops = a.operations || [];
+    if (!ops.length) throw new Error("operations is empty");
+    const actions = [];
+    const warnings = [];
+    const summary = [];
+    const itemOf = (key) => {
+      const i = Zotero.Items.getByLibraryAndKey(libraryID, key);
+      return i && !i.deleted && vis(i) ? i : null;
+    };
+    const label = (i) => `${i.key} ${(field(i, "title") || (i.isNote() ? i.getNoteTitle() : "")).slice(0, 50)}`;
+    for (const op of ops) {
+      const before = actions.length;
+      const line = { op: op.op };
+      const sample = [];
+      let missing = 0;
+      let same = 0;
+      if (op.op === "add_tags" || op.op === "remove_tags") {
+        const tags = [].concat(op.tags || []).map((t) => String(t).trim()).filter(Boolean);
+        if (!tags.length) throw new Error(op.op + ": tags is empty");
+        const keys = await keysOf(op, warnings);
+        line.items = keys.length;
+        for (const key of keys) {
+          const i = itemOf(key);
+          if (!i) { missing++; continue; }
+          for (const tag of tags) {
+            const has = i.hasTag(tag);
+            if (op.op === "add_tags" ? has : !has) { same++; continue; }
+            actions.push(op.op === "add_tags" ? { k: "tag+", key, tag } : { k: "tag-", key, tag, type: i.getTagType(tag) });
+            if (sample.length < 3) sample.push(`${label(i)} ${op.op === "add_tags" ? "+" : "−"} ${tag}`);
+          }
+        }
+      } else if (op.op === "add_to_collection" || op.op === "remove_from_collection") {
+        const add = op.op === "add_to_collection";
+        let col = null;
+        try {
+          col = await resolveCollection(libraryID, op.collection, false);
+        } catch (e) {
+          if (!add || /ambiguous/.test(e.message)) throw e;
+          line.createsCollection = String(op.collection);
+        }
+        const keys = await keysOf(op, warnings);
+        line.items = keys.length;
+        line.collection = col ? collectionPath(col) : String(op.collection);
+        for (const key of keys) {
+          const i = itemOf(key);
+          if (!i || !i.isTopLevelItem()) { missing++; continue; }
+          const inIt = col ? i.inCollection(col.id) : false;
+          if (add ? inIt : !inIt) { same++; continue; }
+          actions.push(add ? { k: "col+", key, ckey: col && col.key, path: col ? null : String(op.collection) }
+            : { k: "col-", key, ckey: col.key });
+          if (sample.length < 3) sample.push(label(i));
+        }
+      } else if (op.op === "set_fields") {
+        const list = op.items || [];
+        line.items = list.length;
+        for (const x of list) {
+          const i = itemOf(String(x.key || "").trim());
+          if (!i || i.isNote()) { missing++; continue; }
+          for (const [name, value] of Object.entries(x.fields || {})) {
+            let fid = Zotero.ItemFields.getID(name);
+            if (fid && !Zotero.ItemFields.isValidForType(fid, i.itemTypeID)) {
+              fid = Zotero.ItemFields.getFieldIDFromTypeAndBase(i.itemTypeID, fid) || null;
+            }
+            if (!fid || name === "itemType") {
+              warnings.push(`${i.key}: field "${name}" does not exist for ${i.itemType}`);
+              continue;
+            }
+            const old = String(i.getField(fid) || "");
+            const val = String(value == null ? "" : value);
+            if (old === val) { same++; continue; }
+            actions.push({ k: "field", key: i.key, fid, name, old, val });
+            if (sample.length < 3) sample.push(`${i.key} ${name}: "${old.slice(0, 40)}" → "${val.slice(0, 40)}"`);
+          }
+        }
+      } else if (op.op === "merge") {
+        const sets = op.sets || [];
+        line.sets = sets.length;
+        const used = new Set(actions.filter((x) => x.k === "merge").flatMap((x) => [x.keep, ...x.others]));
+        for (const set of sets) {
+          const ks = [...new Set([].concat(set).map((k) => String(k).trim()))];
+          const its = ks.map(itemOf);
+          if (ks.length < 2 || its.some((i) => !i)) { missing++; continue; }
+          if (ks.some((k) => used.has(k))) {
+            warnings.push(`merge ${ks.join(" ")}: an item is in two sets; skipped`);
+            continue;
+          }
+          const why = mergeProblem(its[0], its.slice(1));
+          if (why) {
+            warnings.push(`merge ${ks.join(" ")}: not merged, ${why}`);
+            continue;
+          }
+          ks.forEach((k) => used.add(k));
+          actions.push({ k: "merge", keep: ks[0], others: ks.slice(1) });
+          if (sample.length < 3) sample.push(`${label(its[0])} ← ${ks.slice(1).join(" ")}`);
+        }
+      } else {
+        throw new Error(`Unknown op "${op.op}". Use add_tags, remove_tags, add_to_collection, ` +
+          "remove_from_collection, set_fields or merge.");
+      }
+      line.changes = actions.length - before;
+      if (same) line.alreadySo = same;
+      if (missing) line.notFound = missing;
+      line.sample = sample;
+      summary.push(line);
+    }
+    if (actions.length > 5000) throw new Error(`${actions.length} changes in one plan; the limit is 5000. Split it.`);
+    const level = actions.some((x) => x.k !== "tag+" && x.k !== "col+") ? "change" : "add";
+    return { actions, summary, warnings, level, libraryID };
+  }
+
+  async function applyPlan(plan) {
+    const libraryID = plan.libraryID;
+    const done = [];
+    const skipped = [];
+    const get = (key) => {
+      const i = Zotero.Items.getByLibraryAndKey(libraryID, key);
+      return i && !i.deleted && vis(i) ? i : null;
+    };
+    // collections that have to be created
+    const made = new Map();
+    for (const x of plan.actions) {
+      if (x.k === "col+" && !x.ckey) {
+        if (!made.has(x.path)) made.set(x.path, (await resolveCollection(libraryID, x.path, true)).key);
+        x.ckey = made.get(x.path);
+      }
+    }
+    const merges = plan.actions.filter((x) => x.k === "merge");
+    const notes = [];
+    if (plan.level === "change" && Date.now() - lastBackup > 600000) {
+      let ok = false;
+      try {
+        ok = await Zotero.DB.backUpDatabase({ suffix: "claude-bridge", force: true });
+      } catch (e) {
+        Zotero.logError(e);
+      }
+      if (ok) {
+        lastBackup = Date.now();
+        notes.push("Database backed up first: zotero.sqlite.claude-bridge.bak in the Zotero data folder.");
+      } else if (merges.length) {
+        throw new Error("The database backup did not succeed, so nothing was changed (merging needs a backup).");
+      } else {
+        notes.push("No database backup could be made; the changes can still be undone with batch_undo.");
+      }
+    }
+
+    const byItem = new Map();
+    for (const x of plan.actions) {
+      if (x.k === "merge") continue;
+      if (!byItem.has(x.key)) byItem.set(x.key, []);
+      byItem.get(x.key).push(x);
+    }
+    await Zotero.DB.executeTransaction(async () => {
+      if (Zotero.UndoHistory && Zotero.UndoHistory.stageAction) {
+        try {
+          Zotero.UndoHistory.stageAction("undo-action-edit-metadata", { count: byItem.size });
+        } catch (e) { /* undo in Zotero's Edit menu is a bonus */ }
+      }
+      for (const [key, list] of byItem) {
+        const i = get(key);
+        if (!i) {
+          skipped.push(`${key}: no longer there`);
+          continue;
+        }
+        let touched = false;
+        for (const x of list) {
+          if (x.k === "tag+") {
+            if (i.hasTag(x.tag)) continue;
+            i.addTag(x.tag, 0);
+          } else if (x.k === "tag-") {
+            if (!i.hasTag(x.tag)) continue;
+            i.removeTag(x.tag);
+          } else if (x.k === "col+" || x.k === "col-") {
+            const col = Zotero.Collections.getByLibraryAndKey(libraryID, x.ckey);
+            if (!col || col.deleted) {
+              skipped.push(`${key}: collection ${x.ckey} is gone`);
+              continue;
+            }
+            if (x.k === "col+") {
+              if (i.inCollection(col.id)) continue;
+              i.addToCollection(col.id);
+            } else {
+              if (!i.inCollection(col.id)) continue;
+              i.removeFromCollection(col.id);
+            }
+          } else if (x.k === "field") {
+            if (String(i.getField(x.fid) || "") !== x.old) {
+              skipped.push(`${key}: ${x.name} changed since the plan was made`);
+              continue;
+            }
+            i.setField(x.fid, x.val);
+          }
+          touched = true;
+          done.push(x);
+        }
+        if (touched) await i.save();
+      }
+    });
+
+    let merged = 0;
+    if (merges.length) {
+      let mergeItems;
+      try {
+        mergeItems = chromeUtils().importESModule("chrome://zotero/content/mergeItems.mjs").mergeItems;
+      } catch (e) {
+        mergeItems = (m, o) => Zotero.Items.merge(m, o);
+      }
+      for (const x of merges) {
+        const keep = get(x.keep);
+        const others = x.others.map(get);
+        const why = !keep || others.some((o) => !o) ? "an item is no longer there" : mergeProblem(keep, others);
+        if (why) {
+          skipped.push(`merge ${x.keep}: ${why}`);
+          continue;
+        }
+        // fields the kept item lacks are taken from the copies before they go to the trash
+        const filled = [];
+        for (const fid of Zotero.ItemFields.getItemTypeFields(keep.itemTypeID)) {
+          if (keep.getField(fid)) continue;
+          const from = others.find((o) => o.getField(fid));
+          if (!from) continue;
+          keep.setField(fid, from.getField(fid));
+          filled.push(Zotero.ItemFields.getName(fid));
+        }
+        if (filled.length) await keep.saveTx();
+        await mergeItems(keep, others);
+        merged++;
+        done.push({ ...x, filled });
+      }
+    }
+    return { done, skipped, merged, notes };
+  }
+
+  async function undoJournal(journal) {
+    const libraryID = journal.libraryID;
+    let undone = 0;
+    const kept = [];
+    await Zotero.DB.executeTransaction(async () => {
+      const byItem = new Map();
+      for (const x of journal.done) {
+        if (x.k === "merge") continue;
+        if (!byItem.has(x.key)) byItem.set(x.key, []);
+        byItem.get(x.key).push(x);
+      }
+      for (const [key, list] of byItem) {
+        const i = Zotero.Items.getByLibraryAndKey(libraryID, key);
+        if (!i || i.deleted) {
+          kept.push(`${key}: no longer there`);
+          continue;
+        }
+        let touched = false;
+        for (const x of list.reverse()) {
+          const col = x.ckey ? Zotero.Collections.getByLibraryAndKey(libraryID, x.ckey) : null;
+          if (x.k === "tag+" && i.hasTag(x.tag)) i.removeTag(x.tag);
+          else if (x.k === "tag-" && !i.hasTag(x.tag)) i.addTag(x.tag, x.type || 0);
+          else if (x.k === "col+" && col && i.inCollection(col.id)) i.removeFromCollection(col.id);
+          else if (x.k === "col-" && col && !col.deleted && !i.inCollection(col.id)) i.addToCollection(col.id);
+          else if (x.k === "field" && String(i.getField(x.fid) || "") === x.val) i.setField(x.fid, x.old);
+          else {
+            if (x.k === "field") kept.push(`${key}: ${x.name} was changed again afterwards; left as it is`);
+            continue;
+          }
+          touched = true;
+          undone++;
+        }
+        if (touched) await i.save();
+      }
+    });
+    return { undone, kept };
   }
 
   function homeDir() {
@@ -1023,18 +1469,19 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     const abs = field(item, "abstractNote");
     if (abs) out.push("## Abstract", "", abs, "");
 
-    const notes = item.isRegularItem() ? item.getNotes().map((id) => Zotero.Items.get(id)) : [];
+    const notes = item.isRegularItem() ? item.getNotes().map((id) => Zotero.Items.get(id)).filter(vis) : [];
     if (notes.length) {
       out.push("## Notes", "");
       for (const n of notes) out.push(htmlToText(n.getNote()), "", "---", "");
     }
 
     const atts = item.isAttachment() ? [item]
-      : item.getAttachments().map((id) => Zotero.Items.get(id)).filter((x) => x && !x.deleted);
+      : item.getAttachments().map((id) => Zotero.Items.get(id)).filter((x) => x && !x.deleted && vis(x));
     const ann = [];
     for (const att of atts) {
       if (!att.isFileAttachment() || !att.getAnnotations) continue;
       for (const an of att.getAnnotations()) {
+        if (hid.has(an.id)) continue;
         const line = [
           `- p.${an.annotationPageLabel || "?"} (${an.annotationType})`,
           an.annotationText ? ` “${an.annotationText.replace(/\s+/g, " ")}”` : "",
@@ -1185,14 +1632,14 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         });
         if (item.isNote()) json.note = htmlToText(item.getNote());
         if (item.isRegularItem()) {
-          json.notes = item.getNotes().map((id) => {
+          json.notes = item.getNotes().filter((id) => !hid.has(id)).map((id) => {
             const n = Zotero.Items.get(id);
             return { key: n.key, text: htmlToText(n.getNote()) };
           });
           json.attachments = [];
           for (const id of item.getAttachments()) {
             const att = Zotero.Items.get(id);
-            if (!att || att.deleted) continue;
+            if (!att || att.deleted || hid.has(id)) continue;
             json.attachments.push({
               key: att.key,
               title: att.getField("title"),
@@ -1228,7 +1675,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const item = await getItemByKey(getLibraryID(a), a.key);
         const atts = item.isAttachment()
           ? [item]
-          : item.getAttachments().map((id) => Zotero.Items.get(id)).filter((x) => x && !x.deleted);
+          : item.getAttachments().map((id) => Zotero.Items.get(id)).filter((x) => x && !x.deleted && vis(x));
         let text = "";
         const used = [];
         for (const att of atts) {
@@ -1409,11 +1856,12 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const item = await getItemByKey(getLibraryID(a), a.key);
         const atts = item.isAttachment()
           ? [item]
-          : item.getAttachments().map((id) => Zotero.Items.get(id)).filter(Boolean);
+          : item.getAttachments().map((id) => Zotero.Items.get(id)).filter(vis);
         const out = [];
         for (const att of atts) {
           if (!att.isFileAttachment() || !att.getAnnotations) continue;
           for (const an of att.getAnnotations()) {
+        if (hid.has(an.id)) continue;
             out.push({
               attachment: att.key,
               type: an.annotationType,
@@ -1615,6 +2063,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         }
         const hits = [];
         for (const r of rows) {
+          if (hid.has(r.id) || hid.has(r.topID)) continue;
           const type = ANNOTATION_TYPES[r.type] || String(r.type);
           if (a.type && type !== a.type) continue;
           if (color && String(r.color || "").toLowerCase() !== color) continue;
@@ -1740,7 +2189,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           "ORDER BY dateAdded DESC LIMIT ?",
           [libraryID, a.limit || 20]
         );
-        return (await Zotero.Items.getAsync(ids)).map(summarize);
+        return (await Zotero.Items.getAsync(ids)).filter(vis).map(summarize);
       },
     },
     {
@@ -1757,7 +2206,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const col = pane.getSelectedCollection && pane.getSelectedCollection();
         return {
           collection: col ? { key: col.key, path: collectionPath(col) } : null,
-          items: pane.getSelectedItems().map(summarize),
+          items: pane.getSelectedItems().filter(vis).map(summarize),
         };
       },
     },
@@ -2151,7 +2600,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const s = new Zotero.Search();
         s.libraryID = libraryID;
         s.addCondition("deleted", "false");
-        const items = (await Zotero.Items.getAsync(await s.search()))
+        const items = (await Zotero.Items.getAsync(await s.search())).filter(vis)
           .filter((i) => i.isRegularItem() && i.isTopLevelItem());
         const byType = {};
         const tagCount = {};
@@ -2201,10 +2650,19 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       name: "find_duplicates",
       title: "Find duplicates",
       description:
-        "List sets of duplicate items (Zotero's own duplicate detection). Merging is left to the user " +
-        "in Zotero's 'Duplicate Items' view, since it is irreversible.",
+        "List sets of duplicate items (Zotero's own duplicate detection). With mergeable: true the answer is " +
+        "compact and sorted: `mergeable` holds sets that are safe to merge (same type and title, no conflicting " +
+        "DOIs), each as [keep, other, …] with the oldest item first, ready for a merge operation in batch_plan; " +
+        "`held` lists the rest with the reason.",
       annotations: READ,
-      inputSchema: { type: "object", properties: { limit: { type: "integer", default: 50 }, ...LIB } },
+      inputSchema: {
+        type: "object",
+        properties: {
+          mergeable: { type: "boolean", default: false },
+          limit: { type: "integer", default: 50, description: "Most sets to return (mergeable: up to 1000)" },
+          ...LIB,
+        },
+      },
       async run(a) {
         const libraryID = getLibraryID(a);
         const dup = new Zotero.Duplicates(libraryID);
@@ -2212,17 +2670,176 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const ids = await ds.search();
         const seen = new Set();
         const sets = [];
+        const limit = a.mergeable ? Math.min(a.limit || 1000, 1000) : a.limit || 50;
         for (const id of ids) {
           if (seen.has(id)) continue;
           const set = dup.getSetItemsByItemID(id);
           set.forEach((x) => seen.add(x));
-          sets.push((await Zotero.Items.getAsync(set)).map((i) => ({
-            key: i.key, title: field(i, "title"), year: year(i), dateAdded: i.dateAdded,
-            attachments: i.isRegularItem() ? i.getAttachments().length : 0,
-          })));
-          if (sets.length >= (a.limit || 50)) break;
+          const items = (await Zotero.Items.getAsync(set)).filter((i) => vis(i) && !i.deleted);
+          if (items.length < 2) continue;
+          sets.push(items);
+          if (sets.length >= limit) break;
         }
-        return { duplicateSets: sets.length, sets };
+        if (!a.mergeable) {
+          return {
+            duplicateSets: sets.length,
+            sets: sets.map((items) => items.map((i) => ({
+              key: i.key, title: field(i, "title"), year: year(i), dateAdded: i.dateAdded,
+              attachments: i.isRegularItem() ? i.getAttachments().length : 0,
+            }))),
+          };
+        }
+        const mergeable = [];
+        const held = [];
+        for (const items of sets) {
+          items.sort((x, y) => (x.dateAdded < y.dateAdded ? -1 : 1));
+          const why = mergeProblem(items[0], items.slice(1));
+          if (why) held.push({ keys: items.map((i) => i.key), why, title: field(items[0], "title").slice(0, 70) });
+          else mergeable.push(items.map((i) => i.key));
+        }
+        return {
+          mergeable, held,
+          note: "The first key of each set is kept; put another key first to keep that one. Check with the user " +
+            "which keys their own files cite before merging: a merged copy's key stops working.",
+        };
+      },
+    },
+    {
+      name: "query",
+      title: "Query the library with SQL",
+      description:
+        "Run one read-only SQL SELECT (SQLite) over a copy of the library, for counting, comparing and screening " +
+        "many items in one call: the answer is a compact table. The SQL never touches Zotero's own database. " +
+        "Items tagged no-agent and the trash are not in the copy. Full text is not included (use read_items).\n" +
+        Zotero.ClaudeBridgeSnapshot.HELP,
+      annotations: READ,
+      inputSchema: {
+        type: "object",
+        required: ["sql"],
+        properties: {
+          sql: { type: "string", description: "One SELECT statement (WITH … SELECT is fine)" },
+          limit: { type: "integer", default: 200, description: "Most rows to return, up to 5000" },
+          max_cell: { type: "integer", default: 300, description: "Cut each value to this many characters" },
+        },
+      },
+      async run(a) {
+        const limit = Math.min(Math.max(a.limit || 200, 1), 5000);
+        const r = await runQuery(a.sql, limit);
+        return SNAP.format(r.columns, r.rows, { maxCell: Math.max(a.max_cell || 300, 10), more: r.more });
+      },
+    },
+    {
+      name: "batch_plan",
+      title: "Plan many changes at once",
+      description:
+        "Prepare many changes in one call. Nothing is changed: the answer says exactly what would change and gives " +
+        "a plan_id. Show the user the summary, then apply with batch_apply_additions (plans that only add tags or " +
+        "collection memberships) or batch_apply_changes (anything else). Operations, each on `keys` or on the " +
+        "items a `select` SQL query returns (see query; column `key`):\n" +
+        '  {"op":"add_tags","keys":[…],"tags":[…]}   {"op":"remove_tags","select":"SELECT key FROM …","tags":[…]}\n' +
+        '  {"op":"add_to_collection","keys":[…],"collection":"key or path"} (path is created if missing)\n' +
+        '  {"op":"remove_from_collection","keys":[…],"collection":"…"}\n' +
+        '  {"op":"set_fields","items":[{"key":"…","fields":{"title":"…"}}]}\n' +
+        '  {"op":"merge","sets":[["KEEP","OTHER",…],…]}  (from find_duplicates mergeable: true; copies go to the trash)\n' +
+        "Nothing is ever deleted for good. A plan lasts 60 minutes.",
+      annotations: READ,
+      inputSchema: {
+        type: "object",
+        required: ["operations"],
+        properties: { operations: { type: "array", items: { type: "object" } } },
+      },
+      async run(a) {
+        const plan = await makePlan(a);
+        if (!plan.actions.length) {
+          return { changes: 0, summary: plan.summary, warnings: plan.warnings.slice(0, 30), note: "Nothing to change." };
+        }
+        plan.id = "plan-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+        plan.created = Date.now();
+        for (const [k, p] of plans) if (Date.now() - p.created > 3600000) plans.delete(k);
+        plans.set(plan.id, plan);
+        const merges = plan.actions.filter((x) => x.k === "merge").length;
+        return {
+          plan_id: plan.id,
+          changes: plan.actions.length,
+          kind: plan.level === "add" ? "additions only" : "changes existing data",
+          apply_with: plan.level === "add" ? "batch_apply_additions" : "batch_apply_changes",
+          summary: plan.summary,
+          warnings: plan.warnings.slice(0, 30),
+          moreWarnings: Math.max(0, plan.warnings.length - 30) || undefined,
+          note: merges
+            ? "Merging moves the copies to Zotero's trash and cannot be undone with batch_undo (restore from the " +
+              "trash or the backup). Get the user's OK on this plan first."
+            : plan.level === "add" ? "Can be undone with batch_undo." : "Get the user's OK first. Can be undone with batch_undo.",
+        };
+      },
+    },
+    ...[["batch_apply_additions", "Apply a plan that only adds",
+      "Apply a plan from batch_plan that only adds tags or collection memberships. Refuses any other plan. " +
+      "All in one step, undoable with batch_undo.", ADD_ONCE],
+    ["batch_apply_changes", "Apply a plan that changes data",
+      "Apply any plan from batch_plan, including ones that remove tags, take items out of collections, change " +
+      "fields or merge duplicates. The database is backed up first and the run is logged; everything except " +
+      "merges can be undone with batch_undo (merged copies go to Zotero's trash). Only after the user agreed to " +
+      "the plan.", CHANGE]].map(([name, title, description, annotations]) => ({
+      name, title, description, annotations,
+      write: true,
+      inputSchema: { type: "object", required: ["plan_id"], properties: { plan_id: { type: "string" } } },
+      async run(a) {
+        batchOn();
+        const plan = plans.get(String(a.plan_id || ""));
+        if (!plan) throw new Error("Unknown or expired plan_id. Make the plan again with batch_plan.");
+        if (Date.now() - plan.created > 3600000) {
+          plans.delete(plan.id);
+          throw new Error("This plan is older than 60 minutes. Make it again with batch_plan.");
+        }
+        if (name === "batch_apply_additions" && plan.level !== "add") {
+          throw new Error("This plan changes existing data. Use batch_apply_changes, after the user agreed.");
+        }
+        assertEditable(plan.libraryID);
+        plans.delete(plan.id);
+        const r = await applyPlan(plan);
+        const journal = { id: plan.id, applied: new Date().toISOString(), libraryID: plan.libraryID, done: r.done };
+        await io().makeDirectory(journalDir(), { createAncestors: true, ignoreExisting: true });
+        await Zotero.File.putContentsAsync(pu().join(journalDir(), plan.id + ".json"), JSON.stringify(journal));
+        const count = (k) => r.done.filter((x) => x.k === k).length;
+        return {
+          applied: r.done.length,
+          tagsAdded: count("tag+") || undefined, tagsRemoved: count("tag-") || undefined,
+          addedToCollections: count("col+") || undefined, removedFromCollections: count("col-") || undefined,
+          fieldsChanged: count("field") || undefined, setsMerged: r.merged || undefined,
+          skipped: r.skipped.slice(0, 30), moreSkipped: Math.max(0, r.skipped.length - 30) || undefined,
+          notes: r.notes,
+          undo: r.done.some((x) => x.k !== "merge") ? `batch_undo with plan_id ${plan.id}` : undefined,
+        };
+      },
+    })),
+    {
+      name: "batch_undo",
+      title: "Undo an applied batch",
+      description:
+        "Undo what a batch_apply call did, by its plan_id: tags, collection memberships and field values go back " +
+        "to what they were, unless they were changed again since. Merges are not undone (restore the copies from " +
+        "Zotero's trash).",
+      annotations: CHANGE,
+      write: true,
+      inputSchema: { type: "object", required: ["plan_id"], properties: { plan_id: { type: "string" } } },
+      async run(a) {
+        batchOn();
+        const id = String(a.plan_id || "");
+        if (!/^plan-[a-z0-9-]+$/.test(id)) throw new Error("Not a plan_id");
+        const file = pu().join(journalDir(), id + ".json");
+        if (!(await io().exists(file))) throw new Error("No applied batch with this plan_id");
+        const journal = JSON.parse(await Zotero.File.getContentsAsync(file));
+        if (journal.undone) throw new Error("This batch was already undone on " + journal.undone);
+        const r = await undoJournal(journal);
+        journal.undone = new Date().toISOString();
+        await Zotero.File.putContentsAsync(file, JSON.stringify(journal));
+        const merges = journal.done.filter((x) => x.k === "merge").length;
+        return {
+          undone: r.undone,
+          leftAsIs: r.kept.slice(0, 30),
+          mergesNotUndone: merges || undefined,
+        };
       },
     },
     {

@@ -11,7 +11,7 @@ user's own Zotero app (no API key; its tools never delete anything). Its tools a
 `read_items`, `get_fulltext`, `library_map`, `set_library_guide`, `search_annotations`, `get_annotations`, `list_collections`, `get_collection_items`, `recent_items`,
 `get_selected_items`, `library_overview`, `find_duplicates`, `export_citations`, `export_markdown`,
 `add_by_identifier`, `add_item`, `update_item`, `add_note`, `create_collection`, `add_to_collection`,
-`remove_from_collection`, `find_pdf`, `save_webpage`, `attach_file`, `get_job`, `select_in_zotero`. They are
+`remove_from_collection`, `query`, `batch_plan`, `batch_apply_additions`, `batch_apply_changes`, `batch_undo`, `find_pdf`, `save_webpage`, `attach_file`, `get_job`, `select_in_zotero`. They are
 available directly in
 **Claude Code** (CLI or the desktop app's Code tab). See "Where this skill works" below for chat.
 
@@ -70,7 +70,16 @@ Do not suggest turning the mailbox on unless the user asks how to do more in cha
   for the few papers that need them. `export_markdown` when the texts should stay on disk.
 - Reorganising (moving items, removing them from collections, bulk tagging) needs the user's OK on a
   shown plan first. Adding papers they asked for and creating new collections do not.
-- Duplicates are reported, never merged: merging is done by the user in Zotero's "Duplicate Items" view.
+- Whole-library questions (counts, "in A but not in B", items without a PDF or a tag) go to `query`: one SQL
+  SELECT on a read-only copy, answered as a compact table. Do not page through listings for that.
+- Many changes at once: `batch_plan` (changes nothing), show the user its summary, then
+  `batch_apply_additions` for plans that only add tags or collection memberships, or `batch_apply_changes`
+  for anything else, only after the user agreed. Report the plan_id: `batch_undo` reverts a run.
+- Duplicates: `find_duplicates` with `mergeable: true` gives the sets that are safe to merge. Before merging,
+  check which keys the user's own files cite (a merged copy's key stops working) and keep that key first.
+  Merging is a `merge` operation in a batch, after the user agreed; sets listed as `held` are left to the
+  user in Zotero's "Duplicate Items" view. Copies go to Zotero's trash; never empty the trash.
+- Items tagged `no-agent` are not returned by any tool. Do not try to reach them another way.
 - A call that runs longer than ~45 s returns `{"status": "running", "job_id": …}` and keeps working in Zotero:
   call `get_job` with that id (repeat until `status` is `done` or `failed`) instead of calling the tool again.
 
@@ -122,7 +131,7 @@ and call-for-papers pages, news, blog posts, documentation, datasheets, product 
 `/zotero sort [goal]`, e.g. `/zotero sort`, `/zotero sort by research topic`,
 `/zotero sort for a review on chiplet thermal management`, `/zotero sort unfiled`.
 
-1. **Survey**: `library_overview` (types, unfiled count, items without PDF, duplicate sets, collection tree,
+1. **Survey**: `query` for counts and cross-checks (what sits where, what lacks a topic or tag), `library_overview` (types, unfiled count, items without PDF, duplicate sets, collection tree,
    top tags). For the items in scope, page through `search_items` (with `unfiled: true`, a collection, or a
    topic query; use `offset`) and read titles/abstracts with `get_item` where titles are not enough.
 2. **Design** a scheme that fits the goal:
@@ -135,8 +144,8 @@ and call-for-papers pages, news, blog posts, documentation, datasheets, product 
      organisation is untouched.
 3. **Show the plan** before changing anything: a tree with item counts, sample titles per node, items that
    would be moved or removed from a collection, and items you could not place. Ask for confirmation.
-4. **Apply** with `create_collection`, `add_to_collection`, `update_item` (tags) and, only for agreed moves,
-   `remove_from_collection`. Work in batches and report progress.
+4. **Apply** as one batch: `batch_plan` with the agreed operations, then the matching `batch_apply_…` tool.
+   Use `create_collection` for empty collections. Report the plan_id so the run can be undone.
 5. **Finish** with a summary, the duplicate sets (`find_duplicates`) for the user to merge, and the items
    still without a PDF (offer `find_pdf`).
 
