@@ -399,7 +399,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     try {
       await refreshHidden();
       const result = await tool.run(args || {});
-      let text = typeof result === "string" ? result : JSON.stringify(result, null, 1);
+      let text = typeof result === "string" ? result : JSON.stringify(result);
       if (text.length > MAX_TEXT) {
         text = text.slice(0, MAX_TEXT) + "\n…[truncated]";
       }
@@ -813,7 +813,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return out;
   }
 
-  function rankPassages(passages, terms) {
+  function rankPassages(passages, terms, allowLoose) {
     const tightTerms = terms.map((t) => t.replace(/[\s-]+/g, ""));
     const hits = passages.map((p, i) => {
       const plain = foldText(p.text);
@@ -825,11 +825,22 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       return { ...p, i, has, n: has.filter(Boolean).length };
     });
     const weight = terms.map((_, j) => Math.log(1 + hits.length / (1 + hits.filter((h) => h.has[j]).length)) + 0.2);
-    const need = Math.ceil(terms.length / 2);
-    const good = hits.filter((h) => h.n >= need);
+    // Normally at least half of the words must occur in one passage. When the caller named the papers
+    // and nothing reaches that, the passages with the most words are still better than nothing.
+    let need = Math.ceil(terms.length / 2);
+    let good = hits.filter((h) => h.n >= need);
+    let loose = false;
+    if (!good.length && allowLoose && need > 1) {
+      const best = Math.max(0, ...hits.map((h) => h.n));
+      if (best > 0) {
+        need = best;
+        good = hits.filter((h) => h.n >= need);
+        loose = true;
+      }
+    }
     for (const h of good) h.score = h.has.reduce((sum, x, j) => sum + (x ? weight[j] : 0), 0) + h.n;
     good.sort((x, y) => y.score - x.score || x.i - y.i);
-    return { good, missing: terms.filter((_, j) => !hits.some((h) => h.has[j])) };
+    return { good, loose, missing: terms.filter((_, j) => !hits.some((h) => h.has[j])) };
   }
 
   // Share a character budget: short texts are given whole, long ones share the rest equally
@@ -1714,7 +1725,9 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           collection: { type: "string", description: "Or a whole collection, with subcollections (key, name or path)" },
           query: {
             type: "string",
-            description: "Return only passages about this. A few specific words; use \"quotes\" for a phrase",
+            description: "Return only passages about this: 2–4 words that occur together in the text (e.g. " +
+              "\"boundary conductance MW\"); use \"quotes\" for a phrase. Ask again with other words rather than " +
+              "reading full texts",
           },
           max_chars: { type: "integer", default: 50000, description: "Total size of the answer, at most 180000" },
           passages_per_item: { type: "integer", default: 4, description: "With query: the most passages per paper" },
@@ -1794,7 +1807,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           const nothing = [];
           const hits = [];
           for (const d of docs) {
-            const r = rankPassages(passagesOf(d.text), terms);
+            const r = rankPassages(passagesOf(d.text), terms, !a.collection);
             if (r.good.length) hits.push({ d, ...r });
             else nothing.push(d.key);
           }
@@ -1817,13 +1830,17 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           for (const h of shown) {
             out.push(h.d.head);
             out.push(info(h.d, `${h.pick.length} of ${h.good.length} matching passages` +
+              (h.loose ? "; no passage has most of the words together, so these have the most" : "") +
               (h.missing.length ? `; not in this text: ${h.missing.join(", ")}` : "")));
             h.pick.sort((x, y) => x.i - y.i);
             for (const p of h.pick) out.push(`${p.page ? `(p. ${p.page}) ` : "- "}${p.text}`);
             out.push("");
           }
           if (unshown.length) out.push(`Matched, but left out by max_chars: ${unshown.join(" ")}`);
-          if (nothing.length) out.push(`No matching passage: ${nothing.join(" ")}`);
+          if (nothing.length) {
+            out.push(`No matching passage: ${nothing.join(" ")}` +
+              (terms.length > 3 ? " (try 2–3 words that occur together, one query per question)" : ""));
+          }
           out.unshift(`Passages for: ${terms.join(" | ")} (${shown.length} of ${docs.length} papers, best match first)`, "");
         } else {
           const share = shareBudget(docs.map((d) => Math.max(0, d.text.length - offset)), max);

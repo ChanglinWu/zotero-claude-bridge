@@ -1,223 +1,161 @@
 ---
 name: zotero
-description: Use the user's Zotero library as Claude's reference library. Subcommands - push (save papers found in this conversation to Zotero by title or short name), sort (organise the library into collections, or build a topic collection for a goal such as a literature review), read (pull Zotero items, PDFs, notes, web snapshots and screenshots into a local Markdown knowledge base), review (write a literature review from the library), ask (answer a question from the library with citations), cite (BibTeX/bibliography for a manuscript), save (save a web page with a full snapshot, like the Zotero browser connector), check (library health), map (library guide and collection tree), marks (search the user's highlights and comments). Use whenever the user types /zotero or @zotero, or says things like "push this paper to Zotero", "add these to Zotero", "save to my library", "organise my Zotero", "what does my library say about", "整理我的 Zotero", "推送到 Zotero", "存到文献库", "从 Zotero 里找", "写文献综述", "save this page to Zotero", "把这个网页存到 Zotero", "网页快照", "what did I highlight about", "我标红的内容", "我的高亮".
-argument-hint: "push|save|sort|read|review|ask|cite|check|map|marks [what]"
+description: Work with the user's Zotero library through the Claude Bridge for Zotero tools. Subcommands - push (save papers found in this conversation, by title, short name, DOI or arXiv ID), save (web page with a full snapshot), ask (answer from the library with citations), read (export items to a local Markdown knowledge base), review (literature review from the library), sort (organise collections, also for a goal such as a review), cite (BibTeX or bibliography for a manuscript), marks (the user's highlights and comments), map (library guide and collection tree), check (library health, duplicates). Use whenever the user types /zotero or @zotero, or says things like "push this paper to Zotero", "add these to Zotero", "save this page to Zotero", "organise my Zotero", "what does my library say about", "what did I highlight about", "merge the duplicates", "推送到 Zotero", "存到文献库", "把这个网页存到 Zotero", "整理我的 Zotero", "从 Zotero 里找", "写文献综述", "我标红的内容", "合并重复".
+argument-hint: "push|save|ask|read|review|sort|cite|marks|map|check [what]"
 ---
 
 # Zotero
 
-The user's Zotero library is reached through the **Claude Bridge for Zotero** plugin running inside the
-user's own Zotero app (no API key; its tools never delete anything). Its tools are `search_items`, `get_item`,
-`read_items`, `get_fulltext`, `library_map`, `set_library_guide`, `search_annotations`, `get_annotations`, `list_collections`, `get_collection_items`, `recent_items`,
-`get_selected_items`, `library_overview`, `find_duplicates`, `export_citations`, `export_markdown`,
-`add_by_identifier`, `add_item`, `update_item`, `add_note`, `create_collection`, `add_to_collection`,
-`remove_from_collection`, `query`, `batch_plan`, `batch_apply_additions`, `batch_apply_changes`, `batch_undo`, `find_pdf`, `save_webpage`, `attach_file`, `get_job`, `select_in_zotero`. They are
-available directly in
-**Claude Code** (CLI or the desktop app's Code tab). See "Where this skill works" below for chat.
+The library is reached through the tools of the **Claude Bridge for Zotero** plugin, which runs inside the
+user's own Zotero (no API key). Request, if one came with the command: `$ARGUMENTS`
 
-Request: `$ARGUMENTS`
+Take the first word as the subcommand. Without one, infer it: a paper title or identifier → push; a web page
+→ save; a question → ask. With no request, list the subcommands in a few lines.
 
-Read the first word of the request as the subcommand. If there is none, infer it from the request
-(a paper title → push; a web page URL or "this page" → save; a question → ask). With no request at all, briefly list the subcommands.
+## Always
 
-## Where this skill works
+1. **Call `library_map` first, once.** It returns the user's own guide and a compact collection tree with keys.
+   The guide overrides the defaults in this skill (where new items go, what to ignore, how to file).
+   Do not call `list_collections` to explore.
+2. **Never** operate Zotero by screen control or by clicking its UI, never touch `zotero.sqlite`, and never
+   call the plugin's HTTP address yourself. If the tools are missing, see "If the tools are missing".
+3. **Never save a paper twice.** Search first; an existing item is added to another collection.
+4. **Ask before changing what exists**: moving items, removing them from collections, bulk tagging, editing
+   fields, merging. Show the plan and wait. Adding papers the user asked for needs no question.
+5. Nothing is deleted for good, and the trash is never emptied. Items tagged `no-agent` are not returned by
+   any tool: do not try to reach them another way.
+6. Report compactly (a table, not JSON), always with item keys (8 characters, e.g. `ABCD2345`), and end
+   with what changed in Zotero.
 
-**Never operate Zotero through screen control, computer use or by clicking its UI**, never edit
-`zotero.sqlite`, and never script around missing tools with ad-hoc HTTP calls.
+## Reading cheaply
 
-**Claude Code (full use).** If tools ending in `search_items`, `add_by_identifier` … are available, call them
-directly. Everything below (push, save, sort, read, review, ask, cite, check) works here.
-If they are missing: Zotero must be running with the **Claude Bridge for Zotero** plugin (Zotero → Tools →
-Plugins → drag in the .xpi from https://github.com/ChanglinWu/zotero-claude-bridge/releases); then start a new
-session or reconnect with `/mcp`. Check with `curl -s http://127.0.0.1:23119/claude-bridge/info`
-(connection refused → Zotero is not running; `No endpoint found` → the Zotero plugin is not installed).
+Go down this list only as far as the task needs. Each step costs more than the one before.
 
-**Chat mode (Claude Desktop chat, claude.ai): search only.** If the Zotero tools are not available here, say
-so once, in one sentence: *in chat mode Claude cannot save to Zotero or work with the library interactively as
-it does in Claude Code; chat is recommended only for searching the literature.* Then:
-- search for papers (web search), and present the results with title, authors, year, venue and DOI/arXiv
-  link, so the user can pick;
-- to save them, tell the user to run `/zotero push <names or DOIs>` in Claude Code (the desktop app's Code tab),
-  and give the exact command with the identifiers you found;
-- do not ask for folder access, do not use screen control, and do not attempt push, save, sort, notes or any
-  other change to the library from chat.
+| Need | Tool |
+|---|---|
+| Counts, "in A but not in B", missing PDFs, anything over the whole library | `query`: one SQL SELECT on a read-only copy, answered as a table |
+| Candidate papers on a topic | `search_items` inside a collection key; `mode: "everything"` if titles are not enough |
+| What the user found important | `search_annotations`: their own highlights and comments |
+| The relevant passages of many papers | `read_items` with `query`: one call for all of them, also for a whole collection |
+| The full text of a few papers | `read_items` without `query` (one call, shared size limit); `get_fulltext` to page through one |
+| Text that should stay on disk | `export_markdown` |
 
-**Optional folder mailbox (advanced, off by default).** Only if the user has turned it on themselves (Zotero →
-Settings → Advanced → Config Editor → `extensions.zotero-claude-bridge.mailbox` = true) and this chat can open
-`~/Zotero/claude-bridge` (ask for access to that folder only, never the whole `~/Zotero`):
-- `~/Zotero/claude-bridge/status.json` exists and its `updated` time is less than ~2 minutes old → mailbox on.
-- For each call write `~/Zotero/claude-bridge/inbox/<id>.json` with a new unique `<id>` (letters, digits, `-`,
-  `_`): `{"id": "push-01", "tool": "add_by_identifier", "arguments": {"identifiers": ["10.1038/…"], "collection": "cc"}}`.
-- Read the answer from `~/Zotero/claude-bridge/outbox/<id>.json` (`{"ok": …, "result" | "text": …}`); it
-  takes a few seconds, up to a minute for adding papers or saving pages. Calls run one at a time.
-- `export_markdown` through the mailbox can only write inside `~/Zotero/claude-bridge/` (e.g. `…/kb/<topic>`).
-Do not suggest turning the mailbox on unless the user asks how to do more in chat.
+- One `read_items` call for several papers, never `get_fulltext` paper by paper.
+- A passage `query` is 2–4 words that occur together in the text, one query per question. When it misses,
+  ask again with other words; read full texts only for the one or two papers that still need it.
+- **Screen by content, not by tags.** Use collections, title and full-text search, passages and the user's
+  highlights. Tags are hints at best: many come from publishers' websites or from keyword rules, so they
+  miss papers and mislabel others. Never drop a paper because a tag is missing.
+- A call that runs longer than about 45 s returns `{"status": "running", "job_id": …}`: collect the result
+  with `get_job`; do not call the tool again.
 
-## General rules
+## Changing many items
 
-- **Call `library_map` first.** It returns the user's own guide (structure, filing rules, what to ignore), which
-  takes priority over the defaults in this skill, and a compact collection tree with keys. Do not call
-  `list_collections` to explore.
-- Screen cheaply, then read: search inside a collection key, pick from titles, then `get_item` for the few that
-  matter, and full text last. The user's own highlights (`search_annotations`) are a good first screen.
-- Item keys are 8-character IDs such as `ABCD2345`; always show them so the user can refer back.
-- Collections can be given by key, name or path (`Projects/Thesis/Ch2`). Write tools create missing ones.
-- Prefer `add_by_identifier` (DOI, arXiv, ISBN, PMID) over `add_item`: Zotero then fetches the real metadata
-  and an open-access PDF itself. Never invent identifiers or metadata.
-- Show results as a compact table, not raw JSON. End with what changed in Zotero.
-- Several papers: one `read_items` call, never `get_fulltext` paper by paper. Give `query` to get only the
-  relevant passages of each paper, which is usually enough, also to screen a whole collection. Full texts only
-  for the few papers that need them. `export_markdown` when the texts should stay on disk.
-- Reorganising (moving items, removing them from collections, bulk tagging) needs the user's OK on a
-  shown plan first. Adding papers they asked for and creating new collections do not.
-- Whole-library questions (counts, "in A but not in B", items without a PDF or a tag) go to `query`: one SQL
-  SELECT on a read-only copy, answered as a compact table. Do not page through listings for that.
-- Many changes at once: `batch_plan` (changes nothing), show the user its summary, then
-  `batch_apply_additions` for plans that only add tags or collection memberships, or `batch_apply_changes`
-  for anything else, only after the user agreed. Report the plan_id: `batch_undo` reverts a run.
-- Duplicates: `find_duplicates` with `mergeable: true` gives the sets that are safe to merge. Before merging,
-  check which keys the user's own files cite (a merged copy's key stops working) and keep that key first.
-  Merging is a `merge` operation in a batch, after the user agreed; sets listed as `held` are left to the
-  user in Zotero's "Duplicate Items" view. Copies go to Zotero's trash; never empty the trash.
-- Items tagged `no-agent` are not returned by any tool. Do not try to reach them another way.
-- A call that runs longer than ~45 s returns `{"status": "running", "job_id": …}` and keeps working in Zotero:
-  call `get_job` with that id (repeat until `status` is `done` or `failed`) instead of calling the tool again.
+1. `batch_plan` with all operations (add or remove tags, add to or remove from collections, set fields,
+   merge). It changes nothing and returns a summary and a `plan_id`. `select` takes a `query` SELECT, so
+   "everything in collection X without tag Y" needs no list of keys.
+2. Show the summary. Plans that only add tags or collection memberships: `batch_apply_additions`.
+   Anything else: `batch_apply_changes`, only after the user agreed.
+3. Report the `plan_id`. `batch_undo` reverts a run, except merges.
 
-## push — save papers to Zotero
+**Duplicates:** `find_duplicates` with `mergeable: true` returns sets that are safe to merge, each as
+`[keep, other, …]`. Before merging, find out which keys the user's own files cite (a merged copy's key stops
+working) and put that key first. Merge through a batch after the user agreed; the copies go to Zotero's
+trash. Sets listed as `held` are left to the user.
 
-`/zotero push <paper name | short name | DOI | arXiv | URL | "all" | numbers from a list> [to <collection>] [#tag …]`
+## push: save papers
 
-1. **Work out which papers are meant.** Short names ("the AlphaFold paper", "#3", "all of them",
-   "those two reviews") refer to papers already in this conversation (search results, a /report digest,
-   a reading list). Collect title, authors, year and any DOI/arXiv/URL already shown.
-2. **Find an identifier for each** that lacks one:
-   - URL of doi.org / arxiv.org / a publisher page → take the DOI or arXiv ID from it;
-   - otherwise query Crossref (no key needed):
-     `curl -s "https://api.crossref.org/works?rows=3&select=DOI,title,author,issued,container-title&query.bibliographic=<url-encoded title + first author + year>"`
-   - for preprints try arXiv: `curl -s "http://export.arxiv.org/api/query?max_results=3&search_query=ti:%22<title>%22"`
-   - accept a match only if the title clearly matches (ignoring case/punctuation) and the year/author agree.
-     If two candidates are plausible, ask. If none is found, use web search; if you have the paper's
-     landing-page URL, `save_webpage` it (Zotero's translators then read the metadata from the page); as a
-     last resort `add_item` with only the metadata you actually have (plus `url`).
-3. **Add** with one `add_by_identifier` call for all identifiers:
-   - collection: the one the user named; otherwise the collection named in the user's Zotero preference
-     (CLAUDE.md or memory) if any; otherwise `Claude Inbox`.
-   - tags: the user's tags, if any.
-4. **Report** a table: title · status (added / already in library / failed) · key · PDF found? ·
-   collection. If a result lists `possibleDuplicates`, say so and suggest merging them in Zotero's
-   *Duplicate Items* view. For failures, say why and offer `add_item`. Offer `select_in_zotero` for the first item.
+`/zotero push <title | short name | DOI | arXiv | URL | "all" | "#3"> [to <collection>] [#tag …]`
 
-## save — web pages with a snapshot
+1. **Which papers.** Short names ("the AlphaFold paper", "#3", "all") refer to papers already in the
+   conversation. Collect title, authors, year and any identifier shown.
+2. **Identifier for each.** From a doi.org or arxiv.org URL directly. Otherwise look it up:
+   - with a shell: `curl -s "https://api.crossref.org/works?rows=3&select=DOI,title,author,issued,container-title&query.bibliographic=<url-encoded title, first author, year>"`,
+     or for preprints `curl -s "http://export.arxiv.org/api/query?max_results=3&search_query=ti:%22<title>%22"`;
+   - without a shell: web search.
+   Accept a match only if title, year and first author agree; ask when two candidates are plausible.
+   Never invent an identifier or metadata.
+3. **Add** all identifiers with one `add_by_identifier` call. Collection: the one the user named, else the
+   guide's default, else `Claude Inbox`. No identifier: `save_webpage` on the paper's landing page, and
+   only as a last resort `add_item` with the metadata you actually have.
+4. **Report** per paper: title · added / already in library / failed · key · PDF found · collection.
+   Mention `possibleDuplicates` when a result lists them.
 
-`/zotero save <URL | page name found in this conversation> [to <collection>] [#tag …]`
+## save: web pages
 
-For anything that is a web page rather than a paper with an identifier: conference sites, registration
-and call-for-papers pages, news, blog posts, documentation, datasheets, product pages.
+`/zotero save <URL | page found in this conversation> [to <collection>]`
 
-1. Find the URL (from the conversation, or search the web for the official page; prefer the organiser's
-   own site over aggregators).
-2. `save_webpage` with the collection (rules as for push; the user's CLAUDE.md may route some kinds of pages,
-   e.g. conference information, to a specific collection). Zotero runs its site translators, so a journal or
-   news page becomes a properly described item, and stores a full HTML snapshot that is full-text indexed.
-   Saving the same URL again adds a new dated snapshot to the existing item, which is how to keep
-   a page's history (e.g. re-save a registration page once fees are published).
-3. Report: title, item type and how it was saved (`method`), key, snapshot key and indexed size,
-   collection. If the snapshot has very little text (a login wall, a page that needs JavaScript or a
-   cookie banner), say so. Offer a short `add_note` with the key facts from the page (dates, fees,
-   deadlines) when that is what the user cares about.
+For pages that are not papers: conference sites, calls for papers, news, documentation, datasheets.
+`save_webpage` stores a full snapshot that is indexed for search; journal and news pages get proper metadata
+from Zotero's site translators. Saving the same URL again adds a dated snapshot to the existing item.
+Report title, type, key and how much text the snapshot holds; say so when it holds very little (login wall,
+cookie banner). Offer a short `add_note` with the key facts (dates, fees, deadlines) when they matter.
 
-## sort — organise the library
+## ask: answer from the library
 
-`/zotero sort [goal]`, e.g. `/zotero sort`, `/zotero sort by research topic`,
-`/zotero sort for a review on chiplet thermal management`, `/zotero sort unfiled`.
+`/zotero ask <question>`: find candidates (`search_items` in the fitting collections, `search_annotations`),
+then one `read_items` call with the question's key words as `query`. Answer with item keys and pages, keep
+the user's own comments apart from the papers' words, and say plainly what the library does not cover.
 
-1. **Survey**: `query` for counts and cross-checks (what sits where, what lacks a topic or tag), `library_overview` (types, unfiled count, items without PDF, duplicate sets, collection tree,
-   top tags). For the items in scope, page through `search_items` (with `unfiled: true`, a collection, or a
-   topic query; use `offset`) and read titles/abstracts with `get_item` where titles are not enough.
-2. **Design** a scheme that fits the goal:
-   - *General tidy-up*: keep the user's existing collections, add a small number of topic collections
-     (2 levels deep at most, 5–9 per level), place unfiled items, and suggest consistent tags
-     (e.g. `type:review`, `method:…`, `status:to-read`).
-   - *Goal-driven* (review, thesis chapter, proposal): search the WHOLE library for the topic with several
-     queries (synonyms, abbreviations, `mode: "everything"` for full text), then build one collection such
-     as `Review: <topic>` with subcollections per theme. Items are *added* there, not moved, so existing
-     organisation is untouched.
-3. **Show the plan** before changing anything: a tree with item counts, sample titles per node, items that
-   would be moved or removed from a collection, and items you could not place. Ask for confirmation.
-4. **Apply** as one batch: `batch_plan` with the agreed operations, then the matching `batch_apply_…` tool.
-   Use `create_collection` for empty collections. Report the plan_id so the run can be undone.
-5. **Finish** with a summary, the duplicate sets (`find_duplicates`) for the user to merge, and the items
-   still without a PDF (offer `find_pdf`).
+## read: local knowledge base
 
-## read — local knowledge base
+`/zotero read <keys | "selected" | collection | search> [into <folder>]`
 
-`/zotero read <keys | "selected" | collection | search query> [into <folder>]`
+Resolve the items ("selected" → `get_selected_items`; confirm when a search gives more than about 20), then
+`export_markdown` into the folder given, else `<project>/zotero-kb/` (absolute path). Each item becomes one
+Markdown file with metadata, abstract, notes, annotations and full text, plus `index.md`. Existing files are
+kept; `overwrite: true` refreshes them and keeps the old versions in `.previous/`. Read `index.md`, then
+search the files as needed.
 
-1. Resolve the items: "selected"/"this" → `get_selected_items`; a collection name → that collection;
-   otherwise a search (show matches and confirm if more than ~20).
-2. `export_markdown` to the folder the user gave, else `<current project>/zotero-kb/` (absolute path).
-   Each item becomes one `.md` file with front matter, abstract, notes, PDF annotations and full text;
-   web snapshots are included as text and screenshots/figures are copied to `assets/`.
-3. Read `index.md`, then Read/Grep the files as needed; view images in `assets/` with Read.
-4. Tell the user where the knowledge base is, and that later questions can be answered from it
-   (after changes in Zotero, re-run `read`: new items are added, existing files are
-   kept unless you pass `overwrite: true`, which keeps the old versions in `.previous/`).
+## review: literature review
 
-## review — literature review from the library
+`/zotero review <topic> [length, format, focus]`
 
-`/zotero review <topic> [length/format/focus]`
-
-1. Search the whole library with several queries (`mode: "everything"`), plus `/zotero sort`-style
-   collection building if the user wants it filed. Show the shortlist (key, year, title) and ask only if it
-   is clearly too broad or too thin.
-2. `export_markdown` the shortlist into `<project>/zotero-kb/<topic-slug>/`, then read abstracts for all
-   and full text for the core papers.
-3. Build an evidence table (paper · problem · method · data/setup · key result · limitation) and save it as
-   `review-matrix.md`.
-4. Write the review (`review-<topic-slug>.md`): themes, comparison, open problems, gaps. Cite as
-   `[@citationKey]` or (Author, Year) and only cite items from the library; mark claims that would need
-   sources outside it.
+1. Find the papers: several searches (synonyms, abbreviations, `mode: "everything"`) and a `read_items`
+   passage screen over the fitting collections. Show the shortlist (key, year, title).
+2. `export_markdown` the shortlist into `<project>/zotero-kb/<topic>/` and read from there.
+3. Build an evidence table (paper · problem · method · setup · key result · limitation): `review-matrix.md`.
+4. Write `review-<topic>.md`: themes, comparison, open problems. Cite only items from the library and mark
+   claims that would need other sources.
 5. `export_citations` with `format: "bibtex"` → `references.bib` next to the draft.
-6. List gaps: important subtopics with few or no papers in the library, and offer to find and `push` papers.
-7. Optionally save a short summary as a standalone note in the review collection with `add_note`.
+6. List the gaps: subtopics with few or no papers, and offer to find and push papers for them.
 
-## ask — answer from the library
+## sort: organise
 
-`/zotero ask <question>`: search (titles first, then `mode: "everything"`), then `read_items` with the question's key
-words as `query` over the best hits (or a collection) or the local knowledge base if it exists, then
-answer citing item keys and pages. Say clearly when the library does not cover something.
+`/zotero sort [goal]`, e.g. `sort unfiled`, `sort for a review on chiplet thermal management`.
 
-## cite — bibliography for a manuscript
+1. **Survey** with `query` (what sits where, what has no collection, what lacks a PDF) and read titles and
+   abstracts where a title is not enough.
+2. **Design.** Keep the user's structure and the guide's rules. For a goal such as a review, search the whole
+   library and build one collection for it with a few subcollections; items are added there, not moved.
+3. **Show the plan**: the tree with counts, sample titles per node, what would leave a collection, and what
+   you could not place. Wait for the user.
+4. **Apply** as one batch (see "Changing many items") and report the `plan_id`.
 
-`/zotero cite <file.tex|file.md | keys | collection> [bibtex|biblatex|ris|<CSL style e.g. ieee, nature, apa>]`
-- For a manuscript: collect its citation keys (`\cite{…}`, `[@…]`) or reference titles, match them to library
-  items (search by title, compare `citationKey` from `get_item`), write `references.bib` (or the requested
-  format) next to the file, and list citations that are not in the library (offer to `push` them).
-- For keys/collections: `export_citations` and print or save the result.
+## cite · marks · map · check
 
-## map: library guide
+- `cite <file.tex | file.md | keys | collection> [bibtex | biblatex | ris | CSL style]`: for a manuscript,
+  match its citation keys or reference titles to library items, write the bibliography next to the file with
+  `export_citations`, and list citations that are not in the library.
+- `marks <words | colour | collection>`: `search_annotations`. Quote the marked text with paper, page and key.
+- `map`: show `library_map`. To create or change the guide, draft about one page of rules (structure, filing,
+  what to ignore with `hide: A; B`), show it, and save with `set_library_guide` after the user agreed.
+- `check`: `library_overview` and `find_duplicates` with `mergeable: true`; offer `find_pdf` for items
+  without a PDF.
+- Also: `add_note` (Markdown) on an item, `attach_file` for local files (absolute paths in the home folder;
+  `mode: "link"` leaves the file where it is), `select_in_zotero` to show an item to the user.
 
-`/zotero map` shows `library_map`. If there is no guide yet, or the user wants it changed, draft one: how the
-library is organised, filing rules, what to ignore (`hide: Old; Temp`), where finished summaries live. Rules only,
-no lists of papers or counts, about one page. Show the draft, and save with `set_library_guide` after the user
-agrees (`replace: true` only after merging with the existing text).
+## If the tools are missing
 
-## marks: highlights and comments
-
-`/zotero marks <words | colour | collection>`: `search_annotations` with the matching filters. Quote the marked
-text with paper, page and item key, and keep the user's comments apart from the paper's own words. Colours are
-returned by name; ask what a colour means to the user if it matters and the guide does not say.
-
-## Other helpers
-
-- `check`: `library_overview` + `find_duplicates`; offer `find_pdf` for items missing PDFs and a `sort`
-  for unfiled items.
-- `note <item> <text>` / "save this summary to Zotero": `add_note` (Markdown) on the item, or as a
-  standalone note in a collection.
-- `attach <item> <files>`: `attach_file` with absolute paths (inside the home folder). `mode: "import"`
-  (default) stores a copy in Zotero, `"link"` links the file in place. Files already attached (same content)
-  are reported as `existing`. Split very large batches over several calls.
-- `open <item>`: `select_in_zotero`.
-- `snapshot <item> [url]`: `save_webpage` with `parent_key` to attach a fresh snapshot to an existing item.
-- `recent`: `recent_items`.
-- `annotations <item>`: `get_annotations`, grouped by colour/page.
+- **Claude Code, Codex or another MCP client**: Zotero must be running with the plugin installed (Zotero →
+  Tools → Plugins → drag in the `.xpi` from https://github.com/ChanglinWu/zotero-claude-bridge/releases),
+  then start a new session. With a shell, `curl -s http://127.0.0.1:23119/claude-bridge/info` tells which:
+  connection refused → Zotero is not running; `No endpoint found` → the plugin is not installed.
+- **Chat without the tools (Claude Desktop chat, claude.ai)**: say once that here you can search the
+  literature but cannot save to Zotero or work with the library. Search the web, list the papers with DOI or
+  arXiv links, and give the user the `/zotero push …` command to run in Claude Code. Do not ask for folder
+  access and do not use screen control.
+- **Folder mailbox** (only when the user says they turned it on): write a request to
+  `~/Zotero/claude-bridge/inbox/<id>.json` as `{"id": "<id>", "tool": "<name>", "arguments": {…}}` and read
+  the answer from `~/Zotero/claude-bridge/outbox/<id>.json`. `status.json` there is refreshed every 30 s
+  while it is on.

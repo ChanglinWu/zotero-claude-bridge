@@ -109,6 +109,29 @@ If you really want chat to use your library, the Zotero plugin can watch a folde
 
 Writing `@zotero …` or asking in plain words ("push this paper to Zotero", "整理我的 Zotero") also triggers the skill.
 
+### Codex and other agents
+
+The Zotero plugin is a standard MCP server over HTTP, so other agents can use it too. For Codex, add the server to `~/.codex/config.toml` and install the same skill:
+
+```toml
+[mcp_servers.zotero]
+url = "http://127.0.0.1:23119/claude-bridge/mcp"
+```
+
+```bash
+mkdir -p ~/.codex/skills/zotero
+curl -L https://raw.githubusercontent.com/ChanglinWu/zotero-claude-bridge/main/claude-plugin/skills/zotero/SKILL.md -o ~/.codex/skills/zotero/SKILL.md
+```
+
+A few lines in `~/.codex/AGENTS.md` (or the equivalent file of another agent) make sure the library guide is read first:
+
+```markdown
+# Zotero
+- For any Zotero task, call `library_map` first; follow the `zotero` skill.
+- Screen by content, not by tags. Read several papers with one `read_items` call.
+- Plan changes to existing items with `batch_plan` and wait for my OK.
+```
+
 ### Use the skill on its own
 
 The skill is a single file, [`claude-plugin/skills/zotero/SKILL.md`](claude-plugin/skills/zotero/SKILL.md). Read it, fork it, or adapt it to your own workflow. To use it without the Claude Code plugin, for example with a different setup or in your own skills folder:
