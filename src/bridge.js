@@ -16,6 +16,7 @@ Zotero.ClaudeBridge = new function () {
   const INFO_ENDPOINT = "/claude-bridge/info";
   const PREF_READONLY = "extensions.zotero-claude-bridge.readOnly";
   const PREF_MAILBOX = "extensions.zotero-claude-bridge.mailbox";
+  const PREF_EXTENSIONS = "extensions.zotero-claude-bridge.extensions";
   const SERVER_NAME = "zotero";
   const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
   const MAX_TEXT = 200000;
@@ -55,7 +56,7 @@ Zotero.ClaudeBridge = new function () {
           zotero: Zotero.version,
           mcp: `http://127.0.0.1:${Zotero.Prefs.get("httpServer.port") || 23119}${ENDPOINT}`,
           readOnly: isReadOnly(),
-          tools: TOOLS.map((t) => t.name),
+          tools: allTools().map((t) => t.name),
         })];
       },
     };
@@ -134,7 +135,7 @@ Zotero.ClaudeBridge = new function () {
             zotero: Zotero.version,
             updated: new Date(now).toISOString(),
             readOnly: isReadOnly(),
-            tools: TOOLS.map((t) => t.name),
+            tools: allTools().map((t) => t.name),
           }, null, 1));
         }
         if (now - lastCleanup > 600000) {
@@ -182,7 +183,7 @@ Zotero.ClaudeBridge = new function () {
         'use "tool": "list_tools" to get every tool with its parameters.';
     } else if (req.tool === "list_tools") {
       out.ok = true;
-      out.result = TOOLS.map(({ name, description, inputSchema, write }) => ({
+      out.result = allTools().map(({ name, description, inputSchema, write }) => ({
         name, description, write: !!write, parameters: inputSchema,
       }));
     } else {
@@ -306,6 +307,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
               "name to file it. To read several papers, use read_items once (with query for just the relevant " +
               "passages) instead of calling get_fulltext repeatedly; export_markdown puts texts in a local folder. " +
               "For counts, comparisons and screening over the whole library use query (SQL on a read-only copy). " +
+              "For LaTeX, export_citations (format 'bibtex', by keys or collection) returns BibTeX whose entry keys are " +
+              "the items' citation keys; export_bib_file writes the .bib file. citation_counts looks counts up online. " +
               "For many changes at once use batch_plan, then batch_apply_additions or batch_apply_changes. Nothing is ever deleted. " +
               "Item keys are 8-character IDs like 'ABCD2345'.",
           });
@@ -314,7 +317,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           return isNotification ? null : rpcResult(id, {});
         case "tools/list":
           return rpcResult(id, {
-            tools: TOOLS.map(({ name, title, description, inputSchema, annotations }) => ({
+            tools: allTools().map(({ name, title, description, inputSchema, annotations }) => ({
               name, title, description, inputSchema, annotations,
             })),
           });
@@ -375,6 +378,21 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     };
   }
 
+  // Zotero sometimes never reports the end of an import or a file search (seen with publisher PDFs).
+  // Wait this long at most, then go on with what is there; the work itself keeps running in Zotero.
+  const STEP_WAIT_MS = 40000;
+  const TIMED_OUT = Symbol("timed out");
+  async function waitAtMost(promise, ms) {
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeoutCompat(() => resolve(TIMED_OUT), ms); });
+    promise.catch(() => {}); // a late failure must not become an unhandled rejection
+    try {
+      return await Promise.race([promise, late]);
+    } finally {
+      clearTimeoutCompat(timer);
+    }
+  }
+
   function setTimeoutCompat(fn, ms) {
     const t = Components.classes["@mozilla.org/timer;1"].createInstance(Components.interfaces.nsITimer);
     t.initWithCallback({ notify: fn }, ms, Components.interfaces.nsITimer.TYPE_ONE_SHOT);
@@ -385,8 +403,33 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     if (t) t.cancel();
   }
 
+  // Tools of other Zotero plugins. A plugin offers them in a Map:
+  //   Zotero.ClaudeBridgeExtensions.set(pluginID, { name, version, tools: [{ name, title, description,
+  //     inputSchema, annotations, write, run }] })
+  // Read at every call, so load order and reloads do not matter. Only plugins listed in PREF_EXTENSIONS
+  // count, a name that is already taken is skipped, and a tool not marked read-only counts as writing.
+  function allTools() {
+    const tools = [...TOOLS], names = new Set(TOOLS.map((t) => t.name));
+    const allowed = String(Zotero.Prefs.get(PREF_EXTENSIONS, true) || "").split(/[\s,]+/).filter(Boolean);
+    for (const id of allowed) {
+      let offered;
+      try { offered = Zotero.ClaudeBridgeExtensions?.get(id)?.tools; } catch (e) { Zotero.logError(e); }
+      if (!Array.isArray(offered)) continue;
+      for (const t of offered) {
+        if (!t || typeof t.name !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(t.name) || names.has(t.name) ||
+            typeof t.run !== "function" || t.inputSchema?.type !== "object") continue;
+        names.add(t.name);
+        tools.push({
+          name: t.name, title: t.title, description: String(t.description || ""), inputSchema: t.inputSchema,
+          annotations: t.annotations, write: !!t.write || t.annotations?.readOnlyHint !== true, run: (a) => t.run(a),
+        });
+      }
+    }
+    return tools;
+  }
+
   async function runTool({ name, arguments: args }) {
-    const tool = TOOLS.find((t) => t.name === name);
+    const tool = allTools().find((t) => t.name === name);
     if (!tool) {
       return toolError("Unknown tool: " + name);
     }
@@ -1585,6 +1628,27 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return svc.dirsvc.get("Home", Components.interfaces.nsIFile).path;
   }
 
+  // Paths given by clients. On Windows they arrive with either slash and with the drive letter in
+  // either case ("c:/Users/..."), and the file system ignores case: compare accordingly.
+  function pathKit(home) {
+    const win = /^[A-Za-z]:\\/.test(home) || home.startsWith("\\\\");
+    const norm = (raw) => {
+      let s = String(raw || "").trim();
+      if (win) {
+        s = s.replace(/\//g, "\\");
+        if (/^[a-z]:/.test(s)) s = s[0].toUpperCase() + s.slice(1);
+      }
+      return s;
+    };
+    const abs = (s) => (win ? /^[A-Za-z]:\\/.test(s) || s.startsWith("\\\\") : s.startsWith("/"));
+    const fold = (s) => (win ? s.toLowerCase() : s);
+    const sep = win ? "\\" : "/";
+    const h = home.replace(/[\\/]+$/, "");
+    const inside = (s) => fold(s) === fold(h) || fold(s).startsWith(fold(h) + sep);
+    const rel = (s) => s.slice(h.length + 1).split(/[\\/]/); // parts below the home folder
+    return { win, norm, abs, inside, rel, home: h };
+  }
+
   async function fileInfo(path) {
     const st = await io().stat(path);
     return { size: st.size, type: st.type };
@@ -1605,7 +1669,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
   async function tryAttachPDF(item) {
     if (hasFileAttachment(item)) return "already has a file";
     try {
-      const att = await Zotero.Attachments.addAvailableFile(item);
+      const att = await waitAtMost(Zotero.Attachments.addAvailableFile(item), STEP_WAIT_MS);
+      if (att === TIMED_OUT) {
+        return hasFileAttachment(item) ? "attached a file"
+          : `file search not finished after ${STEP_WAIT_MS / 1000} s; it may still arrive, check with get_item or run find_pdf later`;
+      }
       return att ? "attached open-access file" : "no open-access file found";
     } catch (e) {
       return "file lookup failed: " + e.message;
@@ -1662,7 +1730,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
   function exportWithTranslator(items, translatorID) {
     return new Promise((resolve, reject) => {
       const tr = new Zotero.Translate.Export();
-      tr.setItems(items);
+      tr.setItems(items.slice()); // the translator empties the array it is given
       tr.setTranslator(translatorID);
       tr.setHandler("done", (obj, worked) => {
         if (worked) resolve(obj.string);
@@ -1671,6 +1739,105 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       tr.translate();
     });
   }
+
+  // ----- BibTeX helpers -----
+  const BIB_TRANSLATORS = {
+    bibtex: "9cb70025-a888-4a29-a210-93ec52da40d4",
+    biblatex: "b6e39b57-8942-4d11-8259-342c46ce395f",
+    ris: "32d59d2d-b65a-4da4-b0a3-bdd3cfb979e7",
+  };
+
+  // Take whole fields (abstract, file ...) out of BibTeX text; values are brace-balanced.
+  function stripBibFields(text, names) {
+    const re = new RegExp("\\n\\s*(?:" + names.join("|") + ")\\s*=\\s*\\{", "gi");
+    let out = "", pos = 0, m;
+    while ((m = re.exec(text))) {
+      let i = re.lastIndex, depth = 1;
+      while (i < text.length && depth) {
+        const ch = text[i];
+        if (ch === "\\") i++;
+        else if (ch === "{") depth++;
+        else if (ch === "}") depth--;
+        i++;
+      }
+      if (depth) break; // unbalanced: leave the rest as it is
+      if (text[i] === ",") i++;
+      out += text.slice(pos, m.index);
+      pos = i;
+      re.lastIndex = i;
+    }
+    return out + text.slice(pos);
+  }
+
+  function splitBibEntries(text) {
+    return text.split(/\n(?=@\w+\{)/).map((e) => e.trim()).filter((e) => /^@\w+\{/.test(e));
+  }
+
+  const bibNorm = (t) => String(t || "").replace(/[{}\\]/g, "").toLowerCase().replace(/[^a-z0-9\u00c0-\uffff]+/g, "");
+
+  // Which entry key belongs to which Zotero item: by the stored citation key, else by title.
+  function bibKeyTable(entries, items) {
+    const byCite = new Map(), byTitle = new Map();
+    for (const it of items) {
+      let ck = "";
+      try { ck = String(it.getField("citationKey") || ""); } catch (e) {}
+      if (!ck) { try { ck = String(it.toJSON().citationKey || ""); } catch (e) {} }
+      const key = String(it.key);
+      if (ck) byCite.set(ck.trim(), key);
+      const t = bibNorm(field(it, "title"));
+      if (t) byTitle.set(t, byTitle.has(t) ? null : key);
+    }
+    return entries.map((e) => {
+      const citekey = (e.match(/^@\w+\{([^,\s]+),/) || [])[1] || null;
+      const tm = e.match(/\n\s*title\s*=\s*\{([\s\S]*?)\},?\s*\n/i);
+      const key = byCite.get(String(citekey)) || (tm ? byTitle.get(bibNorm(tm[1])) : null) || null;
+      return { citekey, key };
+    });
+  }
+
+  // Regular items named by keys and/or held by a collection (with its subcollections).
+  async function itemsForExport(libraryID, a) {
+    let items = [];
+    for (const k of a.keys || []) items.push(await getItemByKey(libraryID, k));
+    if (a.collection) {
+      const col = await resolveCollection(libraryID, a.collection, false);
+      let ids = col.getChildItems(true, false);
+      for (const sub of col.getDescendents(false, "collection")) {
+        ids = ids.concat(Zotero.Collections.get(sub.id).getChildItems(true, false));
+      }
+      items = items.concat(await Zotero.Items.getAsync([...new Set(ids)]));
+    }
+    items = toTopLevel(items).filter((i) => i.isRegularItem());
+    if (!items.length) throw new Error("Nothing to export: give keys or a collection that holds items");
+    for (const i of items) await i.loadAllData();
+    return items;
+  }
+
+  async function bibText(items, fmt, fields) {
+    let text = await exportWithTranslator(items, BIB_TRANSLATORS[fmt]);
+    if (fields !== "full" && fmt !== "ris") text = stripBibFields(text, ["abstract", "file", "keywords"]);
+    return text.trim() + "\n";
+  }
+
+  // A file the bridge may write a bibliography to: inside the home folder, visible, named *.bib.
+  function checkBibPath(path) {
+    const kit = pathKit(homeDir());
+    path = kit.norm(path);
+    if (!kit.abs(path) || !kit.inside(path) || kit.rel(path).join("") === "") {
+      throw new Error("path must be an absolute path inside the home folder " + kit.home);
+    }
+    const parts = kit.rel(path);
+    if (parts.some((x) => x === ".." || x === "." || x === "")) throw new Error("path must not contain '..' or empty parts");
+    if (parts.some((x) => x.startsWith("."))) throw new Error("Refusing to write into a hidden folder or file");
+    if (parts.length > 1 && /^(Library|AppData|Applications)$/i.test(parts[0])) throw new Error("Refusing to write into " + parts[0]);
+    if (!/\.bib$/i.test(path)) throw new Error("path must end in .bib");
+    return path;
+  }
+
+  const scholarLink = (title) =>
+    title ? "https://scholar.google.com/scholar?q=" + encodeURIComponent('"' + title + '"') : undefined;
+
+  const cleanDOI = (d) => (String(d || "").match(/10\.\d{4,9}\/\S+/) || [""])[0].replace(/[.,;)]+$/, "");
 
   function getStyle(styleRef) {
     let id = styleRef || "apa";
@@ -1928,6 +2095,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         });
         if (item.isNote()) json.note = htmlToText(item.getNote());
         if (item.isRegularItem()) {
+          json.scholarLink = scholarLink(field(item, "title"));
           json.notes = item.getNotes().filter((id) => !hid.has(id)).map((id) => {
             const n = Zotero.Items.get(id);
             return { key: n.key, text: htmlToText(n.getNote()) };
@@ -2670,37 +2838,57 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     },
     {
       name: "export_citations",
-      title: "Export citations",
+      title: "Export citations (BibTeX for LaTeX, RIS, bibliography)",
       description:
-        "Format items as a bibliography or in-text citations with a CSL style (default 'apa'; e.g. " +
-        "'ieee', 'nature', 'chicago-author-date' if installed), or export as bibtex, biblatex, ris or csljson.",
+        "Export items as BibTeX or BibLaTeX for a LaTeX .bib file, as RIS or CSL JSON, or format them as a " +
+        "bibliography or in-text citations with a CSL style (default 'apa'; e.g. 'ieee', 'nature' if installed). " +
+        "Name the items with keys, or give a collection (its subcollections are included). In BibTeX the entry " +
+        "key is the item's citation key in Zotero, so it stays the same from one export to the next: cite with " +
+        "it. BibTeX comes without the abstract, file and keywords (the user's tags) fields unless fields is 'full'. The text is returned, " +
+        "nothing is written: past max_chars the remaining entries are named in a closing comment. To put a " +
+        "whole .bib file on disk without reading it, use export_bib_file.",
       annotations: READ,
       inputSchema: {
         type: "object",
-        required: ["keys"],
         properties: {
           keys: { type: "array", items: { type: "string" } },
+          collection: { type: "string", description: "Key, name or path; every item in it and its subcollections" },
           format: {
             type: "string",
             enum: ["bibliography", "citation", "bibtex", "biblatex", "ris", "csljson"],
             default: "bibliography",
           },
+          fields: { type: "string", enum: ["lean", "full"], default: "lean", description: "bibtex/biblatex: 'full' keeps abstract, file and keywords" },
+          max_chars: { type: "integer", default: 60000, description: "bibtex/biblatex: stop after this much text" },
           style: { type: "string", description: "CSL style ID for bibliography/citation" },
           ...LIB,
         },
       },
       async run(a) {
         const libraryID = getLibraryID(a);
-        const items = [];
-        for (const k of a.keys || []) items.push(await getItemByKey(libraryID, k));
-        if (!items.length) throw new Error("No keys given");
         const fmt = a.format || "bibliography";
-        const translators = {
-          bibtex: "9cb70025-a888-4a29-a210-93ec52da40d4",
-          biblatex: "b6e39b57-8942-4d11-8259-342c46ce395f",
-          ris: "32d59d2d-b65a-4da4-b0a3-bdd3cfb979e7",
-        };
-        if (translators[fmt]) return exportWithTranslator(items, translators[fmt]);
+        if (fmt === "bibtex" || fmt === "biblatex") {
+          const items = await itemsForExport(libraryID, a);
+          const text = await bibText(items, fmt, a.fields);
+          const max = Math.max(2000, a.max_chars || 60000);
+          if (text.length <= max) return text;
+          const entries = splitBibEntries(text);
+          const table = bibKeyTable(entries, items);
+          let out = "", n = 0;
+          while (n < entries.length && out.length + entries[n].length + 2 <= max) out += entries[n++] + "\n\n";
+          if (!n) out = entries[n++] + "\n\n";
+          const rest = table.slice(n).map((t) => t.key || t.citekey);
+          return out + `% ${n} of ${entries.length} entries shown (max_chars ${max}). Not shown: ${rest.join(" ")}\n` +
+            "% Call again with those keys, or write the whole file with export_bib_file.\n";
+        }
+        let items;
+        if (a.collection) items = await itemsForExport(libraryID, a);
+        else {
+          items = [];
+          for (const k of a.keys || []) items.push(await getItemByKey(libraryID, k));
+          if (!items.length) throw new Error("No keys given");
+        }
+        if (BIB_TRANSLATORS[fmt]) return exportWithTranslator(items, BIB_TRANSLATORS[fmt]);
         if (fmt === "csljson") {
           return items.map((i) => Zotero.Utilities.Item.itemToCSLJSON(i));
         }
@@ -2710,6 +2898,129 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         return Zotero.Cite.makeFormattedBibliographyOrCitationList(
           engine, items.filter((i) => i.isRegularItem()), "text", fmt === "citation"
         );
+      },
+    },
+    {
+      name: "export_bib_file",
+      title: "Write a .bib file for LaTeX",
+      description:
+        "Write the BibTeX (or BibLaTeX) of the given items, or of a whole collection with its subcollections, " +
+        "to a .bib file on this computer, and return only the list of entry keys (citekey and Zotero item key), " +
+        "so a large bibliography costs few tokens. The entry key is the item's citation key in Zotero. The file " +
+        "must lie inside the user's home folder, in no hidden or system folder, and end in .bib. An existing " +
+        "file is kept unless overwrite is true; then the old file is first moved beside it as " +
+        "<name>.previous-<time>.bib. This writes a file to disk and changes nothing in Zotero. " +
+        "To read BibTeX text without writing, use export_citations.",
+      annotations: ADD_ONCE,
+      inputSchema: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string", description: "Absolute path of the .bib file, inside the home folder" },
+          keys: { type: "array", items: { type: "string" } },
+          collection: { type: "string", description: "Key, name or path; every item in it and its subcollections" },
+          format: { type: "string", enum: ["bibtex", "biblatex"], default: "bibtex" },
+          fields: { type: "string", enum: ["lean", "full"], default: "lean", description: "'full' keeps abstract, file and keywords" },
+          overwrite: { type: "boolean", default: false },
+          ...LIB,
+        },
+      },
+      async run(a) {
+        const libraryID = getLibraryID(a);
+        const path = checkBibPath(a.path);
+        const fmt = a.format === "biblatex" ? "biblatex" : "bibtex";
+        const items = await itemsForExport(libraryID, a);
+        const text = await bibText(items, fmt, a.fields);
+        const entries = bibKeyTable(splitBibEntries(text), items);
+        let status = "written", previous;
+        if (await io().exists(path)) {
+          if ((await fileInfo(path)).type !== "regular") throw new Error("path is not a file: " + path);
+          if ((await Zotero.File.getContentsAsync(path)) === text) status = "unchanged";
+          else if (!a.overwrite) {
+            throw new Error("File exists: " + path + ". Pass overwrite: true to replace it (the old file is kept beside it).");
+          } else {
+            previous = path.replace(/\.bib$/i, "") + ".previous-" + new Date().toISOString().replace(/[:.]/g, "-") + ".bib";
+            await io().move(path, previous);
+            status = "replaced";
+          }
+        } else {
+          await io().makeDirectory(pu().parent(path), { createAncestors: true, ignoreExisting: true });
+        }
+        if (status !== "unchanged") await Zotero.File.putContentsAsync(path, text);
+        const seen = new Set(), dup = [];
+        for (const e of entries) { if (seen.has(e.citekey)) dup.push(e.citekey); seen.add(e.citekey); }
+        return {
+          status, file: path, previous, format: fmt, entries: entries.length, chars: text.length,
+          duplicateCitekeys: dup.length ? dup : undefined,
+          withoutItemKey: entries.filter((e) => !e.key).length || undefined,
+          citekeys: entries.map((e) => `${e.citekey}${e.key ? " " + e.key : ""}`),
+        };
+      },
+    },
+    {
+      name: "citation_counts",
+      title: "Look up citation counts online",
+      description:
+        "How often items have been cited, from Crossref (default) or OpenAlex: public services that need no " +
+        "key. This tool goes online: for each item it sends that item's DOI, or its title when it has no DOI, " +
+        "and nothing else from the library. A title match is reported as such with the title found, check it. " +
+        "At most 25 items a call. Each result also carries a Google Scholar search link for the user to open " +
+        "(Scholar itself has no interface for programs and is not contacted). Counts differ between sources.",
+      annotations: hints(true, false, true, true),
+      inputSchema: {
+        type: "object",
+        required: ["keys"],
+        properties: {
+          keys: { type: "array", items: { type: "string" }, maxItems: 25 },
+          source: { type: "string", enum: ["crossref", "openalex"], default: "crossref" },
+          ...LIB,
+        },
+      },
+      async run(a) {
+        const libraryID = getLibraryID(a);
+        const keys = (a.keys || []).slice(0, 25);
+        if (!keys.length) throw new Error("No keys given");
+        const src = a.source === "openalex" ? "openalex" : "crossref";
+        const get = async (url) => {
+          const r = await Zotero.HTTP.request("GET", url, { responseType: "json", timeout: 20000, successCodes: false });
+          if (r.status === 404) return null;
+          if (r.status !== 200) throw new Error("HTTP " + r.status);
+          return r.response;
+        };
+        const out = [];
+        for (const k of keys) {
+          const item = await getItemByKey(libraryID, k);
+          const title = field(item, "title");
+          const doi = cleanDOI(field(item, "DOI") || field(item, "url"));
+          const row = { key: item.key, title: title.slice(0, 120), doi: doi || undefined, source: src, scholar: scholarLink(title) };
+          try {
+            if (src === "crossref") {
+              let w = doi ? (await get("https://api.crossref.org/works/" + encodeURIComponent(doi)) || {}).message : null;
+              if (w) row.matchedBy = "doi";
+              else if (title) {
+                const r = await get("https://api.crossref.org/works?rows=1&select=DOI,title,is-referenced-by-count&query.bibliographic=" + encodeURIComponent(title));
+                w = r && r.message.items[0];
+                if (w) { row.matchedBy = "title"; row.matchedTitle = ((w.title || [])[0] || "").slice(0, 120); row.matchedDOI = w.DOI; row.sameTitle = bibNorm(row.matchedTitle) === bibNorm(title); }
+              }
+              if (w) row.citedBy = w["is-referenced-by-count"];
+              else row.error = "not found";
+            } else {
+              let w = doi ? await get("https://api.openalex.org/works/https://doi.org/" + encodeURIComponent(doi).replace(/%2F/g, "/") + "?select=id,doi,title,cited_by_count") : null;
+              if (w) row.matchedBy = "doi";
+              else if (title) {
+                const r = await get("https://api.openalex.org/works?per-page=1&select=id,doi,title,cited_by_count&search=" + encodeURIComponent(title));
+                w = r && r.results[0];
+                if (w) { row.matchedBy = "title"; row.matchedTitle = (w.title || "").slice(0, 120); row.matchedDOI = w.doi; row.sameTitle = bibNorm(row.matchedTitle) === bibNorm(title); }
+              }
+              if (w) { row.citedBy = w.cited_by_count; row.openalex = w.id; }
+              else row.error = "not found";
+            }
+          } catch (e) {
+            row.error = String(e.message || e).slice(0, 120);
+          }
+          out.push(row);
+        }
+        return out;
       },
     },
 
@@ -2763,19 +3074,28 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           try {
             let item = await findExisting(libraryID, ident);
             let status = "existing";
+            let slow = false;
             if (!item) {
               const tr = new Zotero.Translate.Search();
               tr.setIdentifier(ident);
               const translators = await tr.getTranslators();
               if (!translators.length) throw new Error("no translator can resolve this identifier");
               tr.setTranslator(translators);
-              const newItems = await tr.translate({
+              const newItems = await waitAtMost(tr.translate({
                 libraryID,
                 collections: col ? [col.id] : false,
                 saveAttachments: !!(a.attach_pdf !== false),
-              });
-              if (!newItems || !newItems.length) throw new Error("lookup returned nothing");
-              item = newItems[0];
+              }), STEP_WAIT_MS);
+              if (newItems === TIMED_OUT) {
+                // The item is usually saved within seconds; only the end of the import is not reported.
+                item = await findExisting(libraryID, ident);
+                if (!item) throw new Error(`lookup not finished after ${STEP_WAIT_MS / 1000} s; search for the item before trying again`);
+                await item.loadAllData();
+                slow = true;
+              } else {
+                if (!newItems || !newItems.length) throw new Error("lookup returned nothing");
+                item = newItems[0];
+              }
               status = "added";
             }
             if (col && !item.inCollection(col.id)) item.addToCollection(col.id);
@@ -2790,7 +3110,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
               }
             }
             if (col) r.collection = collectionPath(col);
-            if (a.attach_pdf !== false) r.pdf = await tryAttachPDF(item);
+            if (a.attach_pdf !== false) {
+              if (slow && !hasFileAttachment(item)) {
+                r.pdf = "Zotero is still fetching files for this item; check with get_item or run find_pdf later";
+              } else r.pdf = await tryAttachPDF(item);
+            }
             results.push(r);
           } catch (e) {
             results.push({ identifier: label, status: "failed", error: String(e.message || e) });
@@ -3315,11 +3639,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       },
       async run(a) {
         const libraryID = getLibraryID(a);
-        const folder = String(a.folder || "").trim();
-        if (!folder.startsWith("/") && !/^[A-Za-z]:\\/.test(folder)) {
-          throw new Error("folder must be an absolute path");
-        }
-        if (/^\/(System|usr|bin|sbin|etc|private\/etc|Library)(\/|$)/.test(folder)) {
+        const kit = pathKit(homeDir());
+        const folder = kit.norm(a.folder);
+        if (!kit.abs(folder)) throw new Error("folder must be an absolute path");
+        if (/^\/(System|usr|bin|sbin|etc|private\/etc|Library)(\/|$)/.test(folder) ||
+            /^[A-Za-z]:\\(Windows|Program Files( \(x86\))?|ProgramData)(\\|$)/i.test(folder)) {
           throw new Error("Refusing to write into a system folder");
         }
         // collect items
@@ -3678,7 +4002,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const mode = a.mode === "link" ? "link" : "import";
         const paths = [].concat(a.paths || [], a.path || []).map((p) => String(p).trim()).filter(Boolean);
         if (!paths.length) throw new Error("Give path or paths");
-        const home = homeDir();
+        const kit = pathKit(homeDir());
 
         // What is already attached: size -> [{key, path}]
         const existing = [];
@@ -3697,11 +4021,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         for (const raw of paths) {
           const r = { path: raw };
           try {
-            if (!raw.startsWith("/") && !/^[A-Za-z]:\\/.test(raw)) throw new Error("path must be absolute");
-            if (!(await io().exists(raw))) throw new Error("file not found");
-            const path = pu().normalize(raw);
-            if (!(path === home || path.startsWith(home + "/") || path.startsWith(home + "\\"))) {
-              throw new Error("path must be inside the home folder " + home);
+            const given = kit.norm(raw);
+            if (!kit.abs(given)) throw new Error("path must be absolute");
+            const path = kit.norm(pu().normalize(given));
+            if (!kit.inside(path)) {
+              throw new Error("path must be inside the home folder " + kit.home);
             }
             if (!(await io().exists(path))) throw new Error("file not found");
             const info = await fileInfo(path);

@@ -5,3 +5,5 @@ pref("extensions.zotero-claude-bridge.readOnly", false);
 pref("extensions.zotero-claude-bridge.mailbox", false);
 // Batch changes (batch_apply_additions, batch_apply_changes, batch_undo). Set to false to turn them off.
 pref("extensions.zotero-claude-bridge.batch", true);
+// Plugins whose tools are offered next to the bridge's own (plugin IDs, separated by commas). Empty: none.
+pref("extensions.zotero-claude-bridge.extensions", "endnote-link@changlinwu.zotero");

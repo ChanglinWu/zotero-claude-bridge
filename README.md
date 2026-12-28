@@ -50,7 +50,7 @@ There are two parts:
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 35 tools |
+| **Zotero plugin** (`.xpi`) | inside Zotero | the MCP server and its 37 tools |
 | **Claude Code plugin** `zotero` | in Claude Code | the [`/zotero` skill](claude-plugin/skills/zotero/SKILL.md) and the MCP connection |
 
 ## Quick start
@@ -171,6 +171,8 @@ Three things make work on the whole library cheap and safe:
 
 Batch changes can be turned off with `extensions.zotero-claude-bridge.batch` = `false` in Zotero's Config Editor.
 
+Other Zotero plugins can offer their own tools through the bridge. Only plugins whose ID is listed in `extensions.zotero-claude-bridge.extensions` are used, and only while they are installed; set it to an empty string to turn this off.
+
 ## Tools
 
 | Tool | What it does |
@@ -188,7 +190,9 @@ Batch changes can be turned off with `extensions.zotero-claude-bridge.batch` = `
 | `recent_items` | Recently added items |
 | `get_selected_items` | Whatever is selected in the Zotero window right now ("summarise this paper") |
 | `list_libraries` | My Library and group libraries |
-| `export_citations` | Bibliography or citations in any installed CSL style, or BibTeX / BibLaTeX / RIS / CSL-JSON |
+| `export_citations` | BibTeX / BibLaTeX for LaTeX (entry key = the item's citation key; by keys or a whole collection; no abstracts unless asked), RIS, CSL-JSON, or a bibliography in any installed CSL style |
+| `export_bib_file` | Write that BibTeX to a `.bib` file inside the home folder and return only the entry keys |
+| `citation_counts` | Citation counts from Crossref or OpenAlex (goes online; sends only the DOI, or the title when there is none), with a Google Scholar search link to open |
 | `add_by_identifier` | **Add papers by DOI, arXiv ID, ISBN or PMID.** Zotero fetches the metadata and an OA PDF; duplicates are detected; can file into a collection and add tags |
 | `add_item` | Add an item from metadata when there is no identifier |
 | `update_item` | Edit fields, add or remove tags |
@@ -236,7 +240,8 @@ Every tool states all four MCP hints explicitly, so a client that asks before so
 | Kind | `readOnly` | `destructive` | `openWorld` | Tools |
 |---|---|---|---|---|
 | Read | true | false | false | all `search_`, `get_`, `list_`, `read_`, `library_` tools, `query`, `batch_plan`, `find_duplicates`, `recent_items`, `export_citations`, `select_in_zotero` |
-| Add | false | false | false | `add_item`, `add_note`, `create_collection`, `add_to_collection`, `attach_file`, `export_markdown`, `batch_apply_additions` |
+| Read, using online services | true | false | true | `citation_counts` |
+| Add | false | false | false | `add_item`, `add_note`, `create_collection`, `add_to_collection`, `attach_file`, `export_markdown`, `export_bib_file`, `batch_apply_additions` |
 | Add, using online services | false | false | true | `add_by_identifier`, `find_pdf`, `save_webpage` |
 | Change existing data | false | true | false | `update_item`, `remove_from_collection`, `set_library_guide`, `set_collection_summary`, `batch_apply_changes`, `batch_undo` |
 

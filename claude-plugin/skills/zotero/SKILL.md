@@ -174,8 +174,13 @@ collection's line; `describe: [keys]` returns notes in full.
 ## cite · marks · map · check
 
 - `cite <file.tex | file.md | keys | collection> [bibtex | biblatex | ris | CSL style]`: for a manuscript,
-  match its citation keys or reference titles to library items, write the bibliography next to the file with
-  `export_citations`, and list citations that are not in the library.
+  match its citation keys or reference titles to library items and list citations that are not in the
+  library. For LaTeX, `export_bib_file` writes the `.bib` next to the manuscript (by keys or a whole
+  collection) and returns only the entry keys; `export_citations` returns the text instead, 60,000
+  characters at a time. The entry key is the item's citation key in Zotero: cite with it, never invent one.
+- `citation_counts <keys>` goes online (Crossref or OpenAlex) and sends only each DOI, or the title when
+  there is none: use it when the user asks how often something is cited, and check a title match. Google
+  Scholar has no interface for programs: give the user the `scholarLink` from `get_item` to open.
 - `marks <words | colour | collection>`: `search_annotations`. Quote the marked text with paper, page and key.
 - `map`: show `library_map`. To create or change the guide, draft about one page of rules (structure, filing,
   what to ignore with `hide: A; B`), show it, and save with `set_library_guide` after the user agreed.
