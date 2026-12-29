@@ -9,7 +9,7 @@
 **Use Zotero as Claude Code's reference library, with no API key.**
 Papers Claude finds go straight into Zotero, with real metadata, the PDF and duplicate checks. Your whole library, including PDFs, highlights, notes and web snapshots, becomes something Claude can search, read and cite.
 
-[中文说明](#中文说明) · [Quick start](#quick-start) · [The /zotero skill](#the-zotero-skill) · [Tools](#tools)
+[中文说明](#中文说明) · [Quick start](#quick-start) · [The /zotero skill](#the-zotero-skill) · [Tools](#tools) · [My other Zotero plugins](https://github.com/ChanglinWu/zotero-plugins)
 
 ```text
 you › find the original transformer paper and the ResNet paper, and put them in Reading/Deep learning
@@ -258,6 +258,8 @@ The source is plain JavaScript with no build step: `bootstrap.js` and `src/bridg
 ---
 
 ## 中文说明
+
+我的其他 Zotero 插件见[插件目录](https://github.com/ChanglinWu/zotero-plugins)。
 
 这个 Zotero 插件让 **Claude Code** 直接读写你的 Zotero 文献库。**不需要 API 密钥，不需要 zotero.org 账号，也不需要另装服务器。**
 
