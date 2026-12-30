@@ -1228,6 +1228,43 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     await io().remove(snapPath(), { ignoreAbsent: true });
   }
 
+  // Attachment itemIDs whose file is on this computer. Reads only: file names from the database,
+  // then one existence check per file. Stored files live in storage/<key>/<filename>.
+  async function localAttachmentIDs(libraryID) {
+    const rows = (await Zotero.DB.queryAsync(
+      "SELECT A.itemID AS id, I.key AS key, A.linkMode AS mode, A.path AS path FROM itemAttachments A " +
+      "JOIN items I USING (itemID) WHERE I.libraryID=? AND A.linkMode IN (0, 1, 2)", [libraryID])) || [];
+    const have = new Set();
+    const storage = pu().join(Zotero.DataDirectory.dir, "storage");
+    const check = async (r) => {
+      try {
+        let file = null;
+        const path = String(r.path || "");
+        if (r.mode === 2) {
+          const att = Zotero.Items.get(r.id);
+          file = att ? att.getFilePath() : null;
+        } else if (path.startsWith("storage:") && path.length > 8) {
+          file = pu().join(storage, r.key, path.slice(8));
+        }
+        if (file && (await io().exists(file))) have.add(r.id);
+      } catch (e) { /* counted as not here */ }
+    };
+    for (let i = 0; i < rows.length; i += 64) await Promise.all(rows.slice(i, i + 64).map(check));
+    return have;
+  }
+
+  // The same states as the query copy, for one attachment item
+  async function attachmentFileState(att) {
+    if (!att.isAttachment()) return undefined;
+    const mode = att.attachmentLinkMode;
+    let hasLocal = false;
+    if (mode !== 3) {
+      try { hasLocal = !!(await att.fileExists()); } catch (e) { hasLocal = false; }
+    }
+    return SNAP.fileState(mode, hasLocal, att.attachmentSyncState,
+      att.attachmentSyncedHash, att.attachmentSyncedModificationTime);
+  }
+
   async function snapshotConn() {
     if (!snapObserver) {
       snapObserver = Zotero.Notifier.registerObserver(
@@ -1239,7 +1276,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     snapDirty = false;
     const data = await SNAP.build(
       async (sql, params) => (await Zotero.DB.queryAsync(sql, params || [])) || [],
-      Zotero.Libraries.userLibraryID, hid, htmlToText);
+      Zotero.Libraries.userLibraryID, hid, htmlToText,
+      await localAttachmentIDs(Zotero.Libraries.userLibraryID));
     const Sqlite = Zotero.DB.Sqlite ||
       chromeUtils().importESModule("resource://gre/modules/Sqlite.sys.mjs").Sqlite;
     const conn = await Sqlite.openConnection({ path: snapPath() });
@@ -2075,7 +2113,11 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       title: "Get item details",
       description:
         "Full metadata of one item by key: all fields, abstract, creators, tags, collections, " +
-        "child notes (as text) and attachments (with local file paths).",
+        "child notes (as text) and attachments (with local file paths). Each attachment has fileState: " +
+        "local (the file is on this computer), to_download (not here, sync info says a copy can be fetched), " +
+        "no_remote_metadata (a record only: not here and no sync info, e.g. not yet uploaded from the user's other " +
+        "computer), missing (linked file not found) or url (web link). An attachment record is not proof of a file, " +
+        "and a file that is not local may still exist on another computer.",
       annotations: READ,
       inputSchema: {
         type: "object",
@@ -2094,6 +2136,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           return { key: c.key, path: collectionPath(c) };
         });
         if (item.isNote()) json.note = htmlToText(item.getNote());
+        if (item.isAttachment()) json.fileState = await attachmentFileState(item);
         if (item.isRegularItem()) {
           json.scholarLink = scholarLink(field(item, "title"));
           json.notes = item.getNotes().filter((id) => !hid.has(id)).map((id) => {
@@ -2104,10 +2147,13 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           for (const id of item.getAttachments()) {
             const att = Zotero.Items.get(id);
             if (!att || att.deleted || hid.has(id)) continue;
+            const fileState = await attachmentFileState(att);
             json.attachments.push({
               key: att.key,
               title: att.getField("title"),
               contentType: att.attachmentContentType,
+              fileState,
+              syncState: fileState && fileState !== "local" && fileState !== "url" ? att.attachmentSyncState : undefined,
               path: att.isFileAttachment() ? await att.getFilePathAsync() : undefined,
               url: att.getField("url") || undefined,
               hasFullText: att.isFileAttachment() && Zotero.FullText.getItemCacheFile(att).exists(),
@@ -3477,7 +3523,9 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       description:
         "Run one read-only SQL SELECT (SQLite) over a copy of the library, for counting, comparing and screening " +
         "many items in one call: the answer is a compact table. The SQL never touches Zotero's own database. " +
-        "Items tagged no-agent and the trash are not in the copy. Full text is not included (use read_items).\n" +
+        "Items tagged no-agent and the trash are not in the copy. Full text is not included (use read_items). " +
+        "Whether files are on this computer is checked when the copy is made (it is remade after library changes, " +
+        "at the latest every 10 minutes).\n" +
         Zotero.ClaudeBridgeSnapshot.HELP,
       annotations: READ,
       inputSchema: {

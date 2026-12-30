@@ -34,6 +34,7 @@ Go down this list only as far as the task needs. Each step costs more than the o
 | Need | Tool |
 |---|---|
 | Counts, "in A but not in B", missing PDFs, anything over the whole library | `query`: one SQL SELECT on a read-only copy, answered as a table |
+| Whether a paper really has its PDF | `pdf_state` in `query` (`items`) or `fileState` in `get_item`: `local` means the file is on this computer. `pdfs` only counts attachment records. `to_download` and `no_remote_metadata` mean the file is not here, though it may be on the user's other computer: say "not on this computer", not "no PDF" |
 | Candidate papers on a topic | `search_items` inside a collection key; `mode: "everything"` if titles are not enough |
 | What the user found important | `search_annotations`: their own highlights and comments |
 | Where many papers speak about something | `read_items` with `queries`: the sentences that hold the words, each with a passage number (`P12`) and page; one call for all papers, also for a whole collection |

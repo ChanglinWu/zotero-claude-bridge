@@ -14,13 +14,14 @@ var ClaudeBridgeSnapshot = (function () {
     ["items",
       "key TEXT PRIMARY KEY, type TEXT, title TEXT, creators TEXT, year INTEGER, date TEXT, " +
       "publication TEXT, DOI TEXT, url TEXT, abstract TEXT, citationKey TEXT, dateAdded TEXT, " +
-      "dateModified TEXT, pdfs INTEGER, notes INTEGER, collections INTEGER"],
+      "dateModified TEXT, pdfs INTEGER, notes INTEGER, collections INTEGER, pdfs_local INTEGER, pdf_state TEXT"],
     ["fields", "key TEXT, field TEXT, value TEXT"],
     ["creators", "key TEXT, pos INTEGER, last TEXT, first TEXT, role TEXT"],
     ["tags", "key TEXT, tag TEXT, auto INTEGER"],
     ["collections", "ckey TEXT PRIMARY KEY, name TEXT, path TEXT, parent TEXT"],
     ["item_collections", "key TEXT, ckey TEXT, path TEXT"],
-    ["attachments", "akey TEXT PRIMARY KEY, key TEXT, title TEXT, contentType TEXT, linked INTEGER, filename TEXT"],
+    ["attachments", "akey TEXT PRIMARY KEY, key TEXT, title TEXT, contentType TEXT, linked INTEGER, filename TEXT, " +
+      "fileState TEXT, syncState INTEGER"],
     ["notes", "nkey TEXT PRIMARY KEY, key TEXT, title TEXT, text TEXT"],
     ["annotations",
       "xkey TEXT PRIMARY KEY, akey TEXT, key TEXT, type TEXT, color TEXT, page TEXT, text TEXT, " +
@@ -42,19 +43,26 @@ var ClaudeBridgeSnapshot = (function () {
   const HELP =
     "Tables (a copy of the library; top-level items only in `items`, trash and no-agent items left out):\n" +
     "  items(key, type, title, creators, year, date, publication, DOI, url, abstract, citationKey, dateAdded, " +
-    "dateModified, pdfs, notes, collections)   -- creators = 'Last, First; …'; pdfs/notes/collections are counts\n" +
+    "dateModified, pdfs, notes, collections, pdfs_local, pdf_state)\n" +
+    "      -- creators = 'Last, First; …'; pdfs/notes/collections are counts. pdfs counts PDF attachment RECORDS, not files:\n" +
+    "      -- pdfs_local = PDFs whose file is on THIS computer; pdf_state = best fileState among the item's PDFs ('' = no PDF record)\n" +
     "  fields(key, field, value)                 -- every Zotero field, e.g. volume, pages, extra, ISBN\n" +
     "  creators(key, pos, last, first, role)\n" +
     "  tags(key, tag, auto)                      -- auto = 1 for tags added by a translator\n" +
     "  collections(ckey, name, path, parent)     -- path like '20 Topics/Bonding'\n" +
     "  item_collections(key, ckey, path)\n" +
-    "  attachments(akey, key, title, contentType, linked, filename)   -- key = parent item (or itself)\n" +
+    "  attachments(akey, key, title, contentType, linked, filename, fileState, syncState)   -- key = parent item (or itself)\n" +
+    "      -- fileState: local (file is on this computer) | to_download (not here; sync info says a copy exists to fetch) |\n" +
+    "      --   no_remote_metadata (record only: not here and no sync info, e.g. not yet uploaded from another computer) |\n" +
+    "      --   missing (linked file not found) | url (web link, no file). It describes this computer only: a file that is\n" +
+    "      --   not local may still be on the user's other computer. syncState is Zotero's raw value (0, 3 = waiting to upload; 5 = conflict).\n" +
     "  notes(nkey, key, title, text)             -- plain text; key = parent item (or itself)\n" +
     "  annotations(xkey, akey, key, type, color, page, text, comment, dateAdded)\n" +
     "Examples:\n" +
     "  SELECT type, count(*) FROM items GROUP BY 1 ORDER BY 2 DESC\n" +
     "  SELECT key, year, title FROM items WHERE key IN (SELECT key FROM item_collections WHERE path LIKE 'A/%')\n" +
     "    AND key NOT IN (SELECT key FROM tags WHERE tag = 'm:TEM')\n" +
+    "  SELECT pdf_state, count(*) FROM items WHERE type NOT IN ('note','attachment') GROUP BY 1   -- who really lacks a PDF\n" +
     "  SELECT lower(DOI) d, group_concat(key, ' ') FROM items WHERE DOI <> '' GROUP BY d HAVING count(*) > 1";
 
   const ANNOTATION_TYPES = { 1: "highlight", 2: "note", 3: "image", 4: "ink", 5: "underline", 6: "text" };
@@ -71,9 +79,28 @@ var ClaudeBridgeSnapshot = (function () {
       .replace(/\n{3,}/g, "\n\n").trim();
   }
 
-  async function build(fetch, libraryID, hidden, noteText) {
+  // linkMode: 0 imported file, 1 imported URL, 2 linked file, 3 linked URL (4: embedded image)
+  // hasLocal: true/false, or null when it was not checked
+  function fileState(mode, hasLocal, syncState, hash, mtime) {
+    if (mode === 3) return "url";
+    if (hasLocal === null || hasLocal === undefined) return "";
+    if (hasLocal) return "local";
+    if (mode === 2) return "missing";
+    if (syncState === 1 || syncState === 4 || hash || mtime) return "to_download";
+    return "no_remote_metadata";
+  }
+  const STATE_RANK = ["local", "to_download", "no_remote_metadata", "missing", "url"];
+  const better = (a, b) => {
+    if (!a) return b;
+    if (!b) return a;
+    return STATE_RANK.indexOf(a) <= STATE_RANK.indexOf(b) ? a : b;
+  };
+
+  // localFiles: Set of attachment itemIDs whose file is on this computer (null = not checked)
+  async function build(fetch, libraryID, hidden, noteText, localFiles) {
     hidden = hidden || new Set();
     noteText = noteText || stripHTML;
+    localFiles = localFiles || null;
     const ok = (id) => !hidden.has(id);
     const out = {};
     for (const [name] of SCHEMA) out[name] = [];
@@ -88,7 +115,8 @@ var ClaudeBridgeSnapshot = (function () {
     }
 
     const att = await fetch(
-      "SELECT itemID AS id, parentItemID AS parent, linkMode AS mode, contentType AS ct, path AS path FROM itemAttachments");
+      "SELECT itemID AS id, parentItemID AS parent, linkMode AS mode, contentType AS ct, path AS path, " +
+      "syncState AS sync, storageHash AS hash, storageModTime AS mtime FROM itemAttachments");
     const noteRows = await fetch("SELECT itemID AS id, parentItemID AS parent, note AS note, title AS title FROM itemNotes");
     const ann = await fetch(
       "SELECT A.itemID AS id, A.parentItemID AS parent, A.type AS type, A.text AS text, A.comment AS comment, " +
@@ -183,18 +211,25 @@ var ClaudeBridgeSnapshot = (function () {
 
     // children
     const nPDF = new Map();
+    const nPDFLocal = new Map();
+    const pdfState = new Map();
     const nNotes = new Map();
     const isChild = new Set();
     for (const r of att) {
       const it = byID.get(r.id);
       if (!it || !alive(r.id)) continue;
-      if (r.parent) {
-        isChild.add(r.id);
-        if (r.ct === "application/pdf") nPDF.set(r.parent, (nPDF.get(r.parent) || 0) + 1);
+      const state = fileState(r.mode, localFiles ? localFiles.has(r.id) : null, r.sync, r.hash, r.mtime);
+      // a top-level attachment counts for itself, as `pdfs` does
+      const owner = r.parent || r.id;
+      if (r.parent) isChild.add(r.id);
+      if (r.parent ? r.ct === "application/pdf" : true) {
+        if (r.parent) nPDF.set(owner, (nPDF.get(owner) || 0) + 1);
+        if (state === "local") nPDFLocal.set(owner, (nPDFLocal.get(owner) || 0) + 1);
+        pdfState.set(owner, better(pdfState.get(owner), state));
       }
       const path = String(r.path || "");
       out.attachments.push([it.key, topKey(r.id), it.f.title || "", r.ct || "", r.mode === 2 || r.mode === 3 ? 1 : 0,
-        path.replace(/^(storage|attachments):/, "").split(/[\\/]/).pop()]);
+        path.replace(/^(storage|attachments):/, "").split(/[\\/]/).pop(), state, r.sync == null ? null : r.sync]);
     }
     for (const r of noteRows) {
       const it = byID.get(r.id);
@@ -225,6 +260,7 @@ var ClaudeBridgeSnapshot = (function () {
         PUBLICATION_FIELDS.map((n) => f[n]).find(Boolean) || "", f.DOI || "", f.url || "", f.abstractNote || "",
         f.citationKey || "", it.added, it.modified,
         (nPDF.get(it.id) || 0) + (it.type === "attachment" ? 1 : 0), nNotes.get(it.id) || 0, nCols.get(it.id) || 0,
+        nPDFLocal.get(it.id) || 0, pdfState.get(it.id) || "",
       ]);
       for (const [name, value] of Object.entries(f)) out.fields.push([it.key, name, value]);
     }
@@ -257,7 +293,7 @@ var ClaudeBridgeSnapshot = (function () {
     return s;
   }
 
-  return { SCHEMA, INDEXES, HELP, build, format, checkSQL, stripHTML };
+  return { SCHEMA, INDEXES, HELP, build, format, checkSQL, stripHTML, fileState };
 })();
 
 if (typeof Zotero !== "undefined") Zotero.ClaudeBridgeSnapshot = ClaudeBridgeSnapshot;

@@ -178,7 +178,7 @@ Other Zotero plugins can offer their own tools through the bridge. Only plugins 
 | Tool | What it does |
 |---|---|
 | `search_items` | Quick search (title/author/year, all fields, or everything including PDF full text); filter by collection, tag or type |
-| `get_item` | All metadata, abstract, notes, attachments (with local PDF paths), collections |
+| `get_item` | All metadata, abstract, notes, attachments (with local PDF paths), collections Each attachment reports `fileState`: `local`, `to_download`, `no_remote_metadata`, `missing` or `url`. |
 | `read_items` | **Read many papers in one call**, within one total size limit. With `query` or several `queries` (synonyms, another language) each paper answers with the sentences that hold the words, numbered by passage (`P12`) and page, so a whole collection can be screened at once; `passages: ["KEY:P11-P13"]` then returns the surroundings in full. Reference lists are left out |
 | `get_fulltext` | Text of one PDF/EPUB, paged; indexes the file first if needed |
 | `library_map` | **Call first.** Your own guide to the library plus a compact live collection tree with keys, so an agent does not have to list everything in every session |
@@ -200,7 +200,7 @@ Other Zotero plugins can offer their own tools through the bridge. Only plugins 
 | `create_collection` / `add_to_collection` / `remove_from_collection` | Organise items; removing only takes an item out of one collection |
 | `library_overview` | Counts by type, unfiled items, items without a PDF, duplicate sets, retracted papers, collection tree, top tags |
 | `find_duplicates` | Duplicate sets; with `mergeable: true`, the sets that are safe to merge, ready for a batch |
-| `query` | One read-only SQL SELECT over a copy of the library; returns a compact table |
+| `query` | One read-only SQL SELECT over a copy of the library; returns a compact table `items.pdfs_local` and `items.pdf_state` tell whether the PDF file is on this computer; `pdfs` counts attachment records only. |
 | `batch_plan` | Plan many changes at once; changes nothing, returns a summary and a `plan_id` |
 | `batch_apply_additions` / `batch_apply_changes` | Apply a plan: additions only, or any plan (with a database backup first) |
 | `batch_undo` | Undo an applied batch (merges excepted) |
