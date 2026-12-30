@@ -69,10 +69,15 @@ Go down this list only as far as the task needs. Each step costs more than the o
 working) and put that key first. Merge through a batch after the user agreed; the copies go to Zotero's
 trash. Sets listed as `held` are left to the user.
 
-Before a duplicate is set aside for deletion, move what only it has to the item that stays:
-`{"op":"move_children","from":"COPY","to":"KEEP"}`. Attachments keep their highlights; a file the kept item
-already has stays on the copy and the plan says so. A `query` answer that begins with `(CUT:` is incomplete:
-fetch the rest with the LIMIT and OFFSET it names before counting or comparing.
+Duplicates, in two calls: `find_duplicates` with `advise: true` says for each set whether it is one paper saved
+twice (`relation: same`) or something else (two versions, a title written differently: ask first), which item
+to keep and why, and what each copy still holds. Show the user the sets, then one `batch_plan` operation does
+the rest: `{"op":"set_aside","pairs":<pairs from the answer>,"to":"<the user's to-delete collection>"}`. The kept
+item joins the copy's collections and takes over its attachments (with highlights) and notes; a file it already
+has stays on the copy; the copy is left in that one collection. Copies marked `parked` are the user's to handle.
+Deleting stays with the user. To move children only: `{"op":"move_children","from":"COPY","to":"KEEP"}`.
+A `query` answer that begins with `(CUT:` is incomplete: fetch the rest with the LIMIT and OFFSET it names
+before counting or comparing.
 
 ## push: save papers
 

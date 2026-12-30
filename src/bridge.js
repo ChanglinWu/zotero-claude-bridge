@@ -853,6 +853,30 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return out;
   }
 
+  // ids of the collections the user's guide hides (by path or key), their subcollections included
+  async function hiddenCollectionIDs(libraryID) {
+    const out = new Set();
+    if (libraryID !== Zotero.Libraries.userLibraryID) return out;
+    let hidden;
+    try {
+      const notes = await findGuideNotes();
+      hidden = hiddenCollections(notes.length ? htmlToText(notes[0].getNote()) : "");
+    } catch (e) {
+      return out;
+    }
+    if (!hidden.size) return out;
+    for (const c of Zotero.Collections.getByLibrary(libraryID, true)) {
+      if (c.deleted) continue;
+      for (let x = c, i = 0; x && i < 30; x = x.parentID ? Zotero.Collections.get(x.parentID) : null, i++) {
+        if (hidden.has(collectionPath(x).toLowerCase()) || hidden.has(x.key.toLowerCase())) {
+          out.add(c.id);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
   // ----- reading several papers in one call -----
 
   const STOP_WORDS = new Set(("a an and are as at be by can do does for from how in into is it its of on or " +
@@ -1487,6 +1511,57 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           actions.push({ k: "merge", keep: ks[0], others: ks.slice(1) });
           if (sample.length < 3) sample.push(`${label(its[0])} ← ${ks.slice(1).join(" ")}`);
         }
+      } else if (op.op === "set_aside") {
+        // A duplicate copy is put away without losing anything: the kept item joins the copy's
+        // collections, takes over the copy's attachments and notes, and the copy goes to one collection.
+        const pairs = op.pairs || (op.copy || op.keep ? [{ copy: op.copy, keep: op.keep }] : []);
+        if (!pairs.length) throw new Error('set_aside: give "pairs":[{"copy":…,"keep":…},…] and "to"');
+        if (!op.to) throw new Error('set_aside: "to" names the collection the copies go to (key or path)');
+        const target = await resolveCollection(libraryID, op.to, false);
+        const hiddenIDs = await hiddenCollectionIDs(libraryID);
+        line.pairs = pairs.length;
+        line.collection = collectionPath(target);
+        const moved = new Set(actions.filter((x) => x.k === "child").map((x) => x.key));
+        const has = (k, key, ckey) => actions.some((x) => x.k === k && x.key === key && x.ckey === ckey);
+        for (const m of pairs) {
+          const copy = itemOf(String(m.copy || "").trim());
+          const keep = itemOf(String(m.keep || "").trim());
+          if (!copy || !keep) { missing++; continue; }
+          if (copy.id === keep.id || !copy.isRegularItem() || !keep.isRegularItem()) {
+            warnings.push(`set_aside ${m.copy} / ${m.keep}: both must be different regular items; skipped`);
+            continue;
+          }
+          const have = new Set();
+          for (const id of keep.getAttachments()) {
+            const t = Zotero.Items.get(id);
+            if (!t || t.deleted || !t.isFileAttachment()) continue;
+            try {
+              const h = await t.attachmentHash;
+              if (h) have.add(h);
+            } catch (e) { /* no file here */ }
+          }
+          for (const id of [...copy.getAttachments(), ...copy.getNotes()]) {
+            const c = Zotero.Items.get(id);
+            if (!c || c.deleted || !vis(c) || moved.has(c.key)) continue;
+            if (c.isAttachment() && c.isFileAttachment()) {
+              let h = null;
+              try { h = await c.attachmentHash; } catch (e) { /* no file here */ }
+              if (h && have.has(h)) { same++; continue; }
+            }
+            moved.add(c.key);
+            actions.push({ k: "child", key: c.key, from: copy.key, to: keep.key });
+          }
+          for (const cid of copy.getCollections()) {
+            const col = Zotero.Collections.get(cid);
+            if (!col || col.deleted) continue;
+            if (col.id !== target.id && !hiddenIDs.has(col.id) && !keep.inCollection(col.id) && !has("col+", keep.key, col.key)) {
+              actions.push({ k: "col+", key: keep.key, ckey: col.key, path: null });
+            }
+            if (col.id !== target.id) actions.push({ k: "col-", key: copy.key, ckey: col.key });
+          }
+          if (!copy.inCollection(target.id)) actions.push({ k: "col+", key: copy.key, ckey: target.key, path: null });
+          if (sample.length < 3) sample.push(`${label(copy)} → ${line.collection}; kept: ${keep.key}`);
+        }
       } else if (op.op === "move_children") {
         const moves = op.moves || (op.from || op.to ? [{ from: op.from, to: op.to }] : []);
         if (!moves.length) throw new Error('move_children: give "from" and "to", or "moves":[{"from":…,"to":…}]');
@@ -1539,7 +1614,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         }
       } else {
         throw new Error(`Unknown op "${op.op}". Use add_tags, remove_tags, add_to_collection, ` +
-          "remove_from_collection, set_fields, move_children or merge.");
+          "remove_from_collection, set_fields, move_children, set_aside or merge.");
       }
       line.changes = actions.length - before;
       if (same) line.alreadySo = same;
@@ -1552,7 +1627,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     return { actions, summary, warnings, level, libraryID };
   }
 
-  async function applyPlan(plan) {
+  // checkpoint(done) is called whenever what was done so far is safely in the database
+  async function applyPlan(plan, checkpoint) {
     const libraryID = plan.libraryID;
     const done = [];
     const skipped = [];
@@ -1593,7 +1669,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       if (!byItem.has(x.key)) byItem.set(x.key, []);
       byItem.get(x.key).push(x);
     }
-    await Zotero.DB.executeTransaction(async () => {
+    try {
+     await Zotero.DB.executeTransaction(async () => {
       if (Zotero.UndoHistory && Zotero.UndoHistory.stageAction) {
         try {
           Zotero.UndoHistory.stageAction("undo-action-edit-metadata", { count: byItem.size });
@@ -1651,7 +1728,12 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         }
         if (touched) await i.save();
       }
-    });
+     });
+    } catch (e) {
+      done.length = 0; // the transaction was rolled back: nothing of it happened
+      throw e;
+    }
+    if (checkpoint) await checkpoint(done);
 
     let merged = 0;
     if (merges.length) {
@@ -1682,6 +1764,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         await mergeItems(keep, others);
         merged++;
         done.push({ ...x, filled });
+        if (checkpoint) await checkpoint(done);
       }
     }
     return { done, skipped, merged, notes };
@@ -1691,9 +1774,12 @@ https://github.com/ChanglinWu/zotero-claude-bridge
     const libraryID = journal.libraryID;
     let undone = 0;
     const kept = [];
+    // a journal whose run never reported back (Zotero quit in between) lists what was planned;
+    // each step below is undone only if the library is in the state that step would have left
+    const steps = journal.state === "applying" && !(journal.done || []).length ? journal.planned || [] : journal.done || [];
     await Zotero.DB.executeTransaction(async () => {
       const byItem = new Map();
-      for (const x of journal.done) {
+      for (const x of steps) {
         if (x.k === "merge") continue;
         if (!byItem.has(x.key)) byItem.set(x.key, []);
         byItem.get(x.key).push(x);
@@ -3538,13 +3624,23 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         "List sets of duplicate items (Zotero's own duplicate detection). With mergeable: true the answer is " +
         "compact and sorted: `mergeable` holds sets that are safe to merge (same type and title, no conflicting " +
         "DOIs), each as [keep, other, …] with the oldest item first, ready for a merge operation in batch_plan; " +
-        "`held` lists the rest with the reason.",
+        "`held` lists the rest with the reason. With advise: true each set says what it is and what to do: " +
+        "relation is same (one paper saved twice), versions (DOIs differ: preprint and published, conference and " +
+        "journal; not duplicates), title_variant (same DOI, titles written differently) or type_differs; keep is " +
+        "the suggested item to keep (never one that only sits in a collection the guide hides, if another exists; " +
+        "then the one with the user's highlights or notes, then with a file on this " +
+        "computer, then in more collections, then the older) with why; each copy has safeToDrop (true only if it " +
+        "has no notes or highlights and every file on it is also on the kept item) and onlyOnCopy (what would be " +
+        "lost), and parked: true if it sits in a collection the user's guide hides (leave those to the user). " +
+        "`pairs` lists copy/keep for every relation: same set, ready for the set_aside operation of batch_plan.",
       annotations: READ,
       inputSchema: {
         type: "object",
         properties: {
           mergeable: { type: "boolean", default: false },
-          limit: { type: "integer", default: 50, description: "Most sets to return (mergeable: up to 1000)" },
+          advise: { type: "boolean", default: false, description: "Say per set what it is, which item to keep and what each copy still holds" },
+          limit: { type: "integer", default: 50, description: "Most sets to return (mergeable, advise: up to 1000)" },
+          offset: { type: "integer", default: 0, description: "Sets to skip (advise)" },
           ...LIB,
         },
       },
@@ -3555,15 +3651,93 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const ids = await ds.search();
         const seen = new Set();
         const sets = [];
-        const limit = a.mergeable ? Math.min(a.limit || 1000, 1000) : a.limit || 50;
+        const wide = a.mergeable || a.advise;
+        const offset = a.advise ? Math.max(a.offset || 0, 0) : 0;
+        const limit = (wide ? Math.min(a.limit || (a.advise ? 200 : 1000), 1000) : a.limit || 50) + offset;
+        let moreSets = false;
         for (const id of ids) {
           if (seen.has(id)) continue;
           const set = dup.getSetItemsByItemID(id);
           set.forEach((x) => seen.add(x));
           const items = (await Zotero.Items.getAsync(set)).filter((i) => vis(i) && !i.deleted);
           if (items.length < 2) continue;
+          if (sets.length >= limit) { moreSets = true; break; }
           sets.push(items);
-          if (sets.length >= limit) break;
+        }
+        if (a.advise) {
+          const hiddenIDs = await hiddenCollectionIDs(libraryID);
+          const info = async (i) => {
+            const files = []; // { key, hash } of file attachments; hash null when the file is not on this computer
+            let annotations = 0;
+            let other = 0;
+            const atts = i.isRegularItem() ? i.getAttachments().map((id) => Zotero.Items.get(id)).filter((x) => x && !x.deleted && vis(x)) : [];
+            for (const t of atts) {
+              if (!t.isFileAttachment()) { other++; continue; }
+              let hash = null;
+              try { hash = (await t.attachmentHash) || null; } catch (e) { /* not here */ }
+              files.push({ key: t.key, hash });
+              try { annotations += t.getAnnotations().length; } catch (e) { /* not loaded: counts as none */ }
+            }
+            const notes = i.isRegularItem() ? i.getNotes().map((id) => Zotero.Items.get(id)).filter((x) => x && !x.deleted && vis(x)).length : 0;
+            const cols = i.getCollections();
+            return {
+              item: i, files, annotations, notes, other,
+              local: files.filter((f) => f.hash).length,
+              shown: cols.filter((c) => !hiddenIDs.has(c)).length,
+              parked: cols.some((c) => hiddenIDs.has(c)) && !cols.some((c) => !hiddenIDs.has(c)),
+            };
+          };
+          const out = [];
+          const pairs = [];
+          const tally = {};
+          for (const items of sets.slice(offset)) {
+            const list = [];
+            for (const i of items) list.push(await info(i));
+            const dois = new Set(items.map(doiOf).filter(Boolean));
+            const titles = new Set(items.map((i) => normTitle(field(i, "title"))));
+            const types = new Set(items.map((i) => i.itemTypeID));
+            const relation = dois.size > 1 ? "versions" : types.size > 1 ? "type_differs" : titles.size > 1 ? "title_variant" : "same";
+            tally[relation] = (tally[relation] || 0) + 1;
+            // an item the user already put in a hidden collection (to delete, to merge) is never preferred
+            const rank = (x) => [!x.parked, x.annotations > 0, x.notes > 0, x.local > 0, x.shown].map(Number);
+            list.sort((x, y) => {
+              const rx = rank(x), ry = rank(y);
+              for (let k = 0; k < rx.length; k++) if (rx[k] !== ry[k]) return ry[k] - rx[k];
+              return x.item.dateAdded < y.item.dateAdded ? -1 : 1;
+            });
+            const keep = list[0];
+            const why = keep.annotations ? "has your highlights" : keep.notes ? "has notes"
+              : keep.local && list.some((x) => !x.local) ? "has a file on this computer"
+                : list.some((x) => x.shown !== keep.shown) ? "is in more collections" : "is the oldest";
+            const haveHashes = new Set(keep.files.map((f) => f.hash).filter(Boolean));
+            const copies = list.slice(1).map((x) => {
+              const unknown = x.files.filter((f) => !f.hash).length;
+              const extra = x.files.filter((f) => f.hash && !haveHashes.has(f.hash)).length;
+              const only = {};
+              if (extra) only.files = extra;
+              if (unknown) only.filesNotOnThisComputer = unknown;
+              if (x.other) only.links = x.other;
+              if (x.notes) only.notes = x.notes;
+              if (x.annotations) only.highlights = x.annotations;
+              const safe = !extra && !unknown && !x.notes && !x.annotations;
+              if (relation === "same" && !x.parked) pairs.push({ copy: x.item.key, keep: keep.item.key });
+              return {
+                key: x.item.key, safeToDrop: safe, onlyOnCopy: Object.keys(only).length ? only : undefined,
+                parked: x.parked || undefined,
+              };
+            });
+            out.push({
+              relation, title: field(keep.item, "title").slice(0, 70), keep: keep.item.key, why, copies,
+              dois: dois.size > 1 ? [...dois] : undefined,
+            });
+          }
+          return {
+            sets: out.length, relations: tally, moreSets: moreSets || undefined, results: out, pairs,
+            note: "Only relation: same is one paper saved twice. For those, batch_plan set_aside with `pairs` moves what " +
+              "only the copy has to the kept item and puts the copy in the collection you name; deleting is the user's " +
+              "step. Do not touch parked copies or the other relations without asking. A merged or deleted copy's key " +
+              "stops working: check which keys the user's own files cite.",
+          };
         }
         if (!a.mergeable) {
           return {
@@ -3645,6 +3819,10 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         '  {"op":"move_children","from":"COPY","to":"KEEP"}  or "moves":[{"from":…,"to":…},…]: moves the attachments ' +
         '(with their highlights) and notes of one item to another, e.g. before a duplicate is removed; "what":["attachments"] ' +
         'or ["notes"] limits it. A file the target already has (same content) stays where it is. Nothing is deleted.\n' +
+        '  {"op":"set_aside","pairs":[{"copy":"…","keep":"…"},…],"to":"collection"}: puts duplicate copies away without ' +
+        'losing anything, in one step: the kept item joins the copy\'s collections (not ones the guide hides) and takes ' +
+        'over its attachments and notes (a file it already has stays on the copy), and the copy is left in the "to" ' +
+        'collection only. Pairs come from find_duplicates advise: true. Nothing is deleted.\n' +
         '  {"op":"merge","sets":[["KEEP","OTHER",…],…]}  (from find_duplicates mergeable: true; copies go to the trash)\n' +
         "Nothing is ever deleted for good. A plan lasts 60 minutes.",
       annotations: READ,
@@ -3702,10 +3880,34 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         }
         assertEditable(plan.libraryID);
         plans.delete(plan.id);
-        const r = await applyPlan(plan);
-        const journal = { id: plan.id, applied: new Date().toISOString(), libraryID: plan.libraryID, done: r.done };
+        // The journal exists before anything changes, so a run that is cut short can still be undone
+        const journal = {
+          id: plan.id, applied: new Date().toISOString(), libraryID: plan.libraryID, state: "applying",
+          planned: plan.actions.filter((x) => x.k !== "merge"), done: [],
+        };
+        const file = pu().join(journalDir(), plan.id + ".json");
+        const write = () => Zotero.File.putContentsAsync(file, JSON.stringify(journal));
         await io().makeDirectory(journalDir(), { createAncestors: true, ignoreExisting: true });
-        await Zotero.File.putContentsAsync(pu().join(journalDir(), plan.id + ".json"), JSON.stringify(journal));
+        await write();
+        let r;
+        try {
+          r = await applyPlan(plan, async (done) => {
+            journal.done = done.slice();
+            await write();
+          });
+        } catch (e) {
+          journal.state = "failed";
+          journal.error = String(e && e.message || e).slice(0, 300);
+          await write().catch(() => {});
+          const n = journal.done.length;
+          throw new Error(journal.error + (n
+            ? ` (${n} changes were made before this; undo them with batch_undo and plan_id ${plan.id})`
+            : " (nothing was changed)"));
+        }
+        journal.state = "applied";
+        journal.done = r.done;
+        delete journal.planned;
+        await write();
         const count = (k) => r.done.filter((x) => x.k === k).length;
         return {
           applied: r.done.length,
@@ -3738,12 +3940,19 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         const journal = JSON.parse(await Zotero.File.getContentsAsync(file));
         if (journal.undone) throw new Error("This batch was already undone on " + journal.undone);
         const r = await undoJournal(journal);
-        journal.undone = new Date().toISOString();
+        // "undone" only when nothing was left behind; otherwise the call may be repeated later
+        if (r.kept.length) journal.partlyUndone = new Date().toISOString();
+        else journal.undone = new Date().toISOString();
         await Zotero.File.putContentsAsync(file, JSON.stringify(journal));
-        const merges = journal.done.filter((x) => x.k === "merge").length;
+        const merges = (journal.done || []).filter((x) => x.k === "merge").length;
         return {
           undone: r.undone,
           leftAsIs: r.kept.slice(0, 30),
+          moreLeftAsIs: Math.max(0, r.kept.length - 30) || undefined,
+          complete: !r.kept.length,
+          note: r.kept.length
+            ? "Some steps were left as they are (see leftAsIs). batch_undo may be called again for them."
+            : journal.state === "applying" ? "This run had not reported back; what it was found to have changed was undone." : undefined,
           mergesNotUndone: merges || undefined,
         };
       },

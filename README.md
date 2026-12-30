@@ -199,11 +199,11 @@ Other Zotero plugins can offer their own tools through the bridge. Only plugins 
 | `add_note` | Add a Markdown note to an item, or a standalone note |
 | `create_collection` / `add_to_collection` / `remove_from_collection` | Organise items; removing only takes an item out of one collection |
 | `library_overview` | Counts by type, unfiled items, items without a PDF, duplicate sets, retracted papers, collection tree, top tags |
-| `find_duplicates` | Duplicate sets; with `mergeable: true`, the sets that are safe to merge, ready for a batch |
+| `find_duplicates` | Duplicate sets; with `mergeable: true`, the sets that are safe to merge, ready for a batch With `advise: true` each set says whether it is one paper saved twice or two versions, which item to keep and why, and what each copy still holds (`safeToDrop`, `onlyOnCopy`). |
 | `query` | One read-only SQL SELECT over a copy of the library; returns a compact table `items.pdfs_local` and `items.pdf_state` tell whether the PDF file is on this computer; `pdfs` counts attachment records only. A result longer than 180,000 characters is cut at a whole row and its first line says so. |
-| `batch_plan` | Plan many changes at once; changes nothing, returns a summary and a `plan_id` `move_children` moves the attachments (with their highlights) and notes of one item to another, e.g. from a duplicate to the item you keep; a file the target already has stays put. |
+| `batch_plan` | Plan many changes at once; changes nothing, returns a summary and a `plan_id` `move_children` moves the attachments (with their highlights) and notes of one item to another, e.g. from a duplicate to the item you keep; a file the target already has stays put. `set_aside` puts duplicate copies away in one step: the kept item joins the copy's collections and takes over its attachments and notes, and the copy is left in one collection you name. |
 | `batch_apply_additions` / `batch_apply_changes` | Apply a plan: additions only, or any plan (with a database backup first) |
-| `batch_undo` | Undo an applied batch (merges excepted) |
+| `batch_undo` | Undo an applied batch (merges excepted) The log is written before a batch starts, so a run that was cut short can be undone too; when some steps cannot be undone the answer says which, and the call can be repeated. |
 | `export_markdown` | Writes items as Markdown (with full text, annotations and images) into a local folder. Existing files are kept; `overwrite: true` refreshes them and moves the old versions to `.previous/`. Returns every file written |
 | `find_pdf` | Find and attach an open-access PDF for existing items |
 | `save_webpage` | Save a web page with a full snapshot, using a hidden browser and Zotero's site translators, either as a new item or as a fresh snapshot of an existing one |
