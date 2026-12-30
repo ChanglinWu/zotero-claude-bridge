@@ -200,8 +200,8 @@ Other Zotero plugins can offer their own tools through the bridge. Only plugins 
 | `create_collection` / `add_to_collection` / `remove_from_collection` | Organise items; removing only takes an item out of one collection |
 | `library_overview` | Counts by type, unfiled items, items without a PDF, duplicate sets, retracted papers, collection tree, top tags |
 | `find_duplicates` | Duplicate sets; with `mergeable: true`, the sets that are safe to merge, ready for a batch |
-| `query` | One read-only SQL SELECT over a copy of the library; returns a compact table `items.pdfs_local` and `items.pdf_state` tell whether the PDF file is on this computer; `pdfs` counts attachment records only. |
-| `batch_plan` | Plan many changes at once; changes nothing, returns a summary and a `plan_id` |
+| `query` | One read-only SQL SELECT over a copy of the library; returns a compact table `items.pdfs_local` and `items.pdf_state` tell whether the PDF file is on this computer; `pdfs` counts attachment records only. A result longer than 180,000 characters is cut at a whole row and its first line says so. |
+| `batch_plan` | Plan many changes at once; changes nothing, returns a summary and a `plan_id` `move_children` moves the attachments (with their highlights) and notes of one item to another, e.g. from a duplicate to the item you keep; a file the target already has stays put. |
 | `batch_apply_additions` / `batch_apply_changes` | Apply a plan: additions only, or any plan (with a database backup first) |
 | `batch_undo` | Undo an applied batch (merges excepted) |
 | `export_markdown` | Writes items as Markdown (with full text, annotations and images) into a local folder. Existing files are kept; `overwrite: true` refreshes them and moves the old versions to `.previous/`. Returns every file written |

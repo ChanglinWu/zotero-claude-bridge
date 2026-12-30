@@ -58,7 +58,7 @@ Go down this list only as far as the task needs. Each step costs more than the o
 ## Changing many items
 
 1. `batch_plan` with all operations (add or remove tags, add to or remove from collections, set fields,
-   merge). It changes nothing and returns a summary and a `plan_id`. `select` takes a `query` SELECT, so
+   move attachments and notes to another item, merge). It changes nothing and returns a summary and a `plan_id`. `select` takes a `query` SELECT, so
    "everything in collection X without tag Y" needs no list of keys.
 2. Show the summary. Plans that only add tags or collection memberships: `batch_apply_additions`.
    Anything else: `batch_apply_changes`, only after the user agreed.
@@ -68,6 +68,11 @@ Go down this list only as far as the task needs. Each step costs more than the o
 `[keep, other, …]`. Before merging, find out which keys the user's own files cite (a merged copy's key stops
 working) and put that key first. Merge through a batch after the user agreed; the copies go to Zotero's
 trash. Sets listed as `held` are left to the user.
+
+Before a duplicate is set aside for deletion, move what only it has to the item that stays:
+`{"op":"move_children","from":"COPY","to":"KEEP"}`. Attachments keep their highlights; a file the kept item
+already has stays on the copy and the plan says so. A `query` answer that begins with `(CUT:` is incomplete:
+fetch the rest with the LIMIT and OFFSET it names before counting or comparing.
 
 ## push: save papers
 

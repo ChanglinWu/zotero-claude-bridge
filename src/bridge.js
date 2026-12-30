@@ -20,6 +20,7 @@ Zotero.ClaudeBridge = new function () {
   const SERVER_NAME = "zotero";
   const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
   const MAX_TEXT = 200000;
+  const QUERY_MAX_TEXT = 180000; // a query answer is cut at whole rows, below MAX_TEXT
 
   let version = "0.0.0";
 
@@ -1486,9 +1487,59 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           actions.push({ k: "merge", keep: ks[0], others: ks.slice(1) });
           if (sample.length < 3) sample.push(`${label(its[0])} ← ${ks.slice(1).join(" ")}`);
         }
+      } else if (op.op === "move_children") {
+        const moves = op.moves || (op.from || op.to ? [{ from: op.from, to: op.to }] : []);
+        if (!moves.length) throw new Error('move_children: give "from" and "to", or "moves":[{"from":…,"to":…}]');
+        const what = [].concat(op.what || ["attachments", "notes"]);
+        if (what.some((w) => w !== "attachments" && w !== "notes")) {
+          throw new Error('move_children: "what" may hold "attachments" and "notes"');
+        }
+        line.pairs = moves.length;
+        const planned = new Set(actions.filter((x) => x.k === "child").map((x) => x.key));
+        for (const m of moves) {
+          const from = itemOf(String(m.from || "").trim());
+          const to = itemOf(String(m.to || "").trim());
+          if (!from || !to) { missing++; continue; }
+          if (from.id === to.id || !from.isRegularItem() || !to.isRegularItem()) {
+            warnings.push(`move_children ${m.from} → ${m.to}: both must be different regular items; skipped`);
+            continue;
+          }
+          const live = (ids) => ids.map((id) => Zotero.Items.get(id)).filter((c) => c && !c.deleted && vis(c));
+          // files already on the target, by content
+          const have = new Set();
+          if (what.includes("attachments")) {
+            for (const t of live(to.getAttachments())) {
+              try {
+                const h = t.isFileAttachment() ? await t.attachmentHash : null;
+                if (h) have.add(h);
+              } catch (e) { /* no file here */ }
+            }
+          }
+          const children = [];
+          if (what.includes("attachments")) children.push(...live(from.getAttachments()));
+          if (what.includes("notes")) children.push(...live(from.getNotes()));
+          for (const c of children) {
+            if (planned.has(c.key)) continue;
+            if (c.isAttachment() && c.isFileAttachment()) {
+              let h = null;
+              try { h = await c.attachmentHash; } catch (e) { /* no file here */ }
+              if (h && have.has(h)) {
+                same++;
+                warnings.push(`${c.key} stays on ${from.key}: the same file is already attached to ${to.key}`);
+                continue;
+              }
+            }
+            planned.add(c.key);
+            actions.push({ k: "child", key: c.key, from: from.key, to: to.key });
+            if (sample.length < 3) {
+              sample.push(`${c.key} ${c.isNote() ? "note" : c.attachmentContentType || "attachment"} ` +
+                `"${(c.isNote() ? c.getNoteTitle() : c.getField("title")).slice(0, 40)}": ${from.key} → ${to.key}`);
+            }
+          }
+        }
       } else {
         throw new Error(`Unknown op "${op.op}". Use add_tags, remove_tags, add_to_collection, ` +
-          "remove_from_collection, set_fields or merge.");
+          "remove_from_collection, set_fields, move_children or merge.");
       }
       line.changes = actions.length - before;
       if (same) line.alreadySo = same;
@@ -1581,6 +1632,19 @@ https://github.com/ChanglinWu/zotero-claude-bridge
               continue;
             }
             i.setField(x.fid, x.val);
+          } else if (x.k === "child") {
+            // an attachment or note goes to another parent; its file stays in storage/<its own key>
+            const from = get(x.from);
+            const to = get(x.to);
+            if (!from || !to || !to.isRegularItem()) {
+              skipped.push(`${key}: ${!to ? x.to : x.from} is no longer there`);
+              continue;
+            }
+            if (i.parentItemID !== from.id) {
+              skipped.push(`${key}: no longer under ${x.from}`);
+              continue;
+            }
+            i.parentID = to.id;
           }
           touched = true;
           done.push(x);
@@ -1648,7 +1712,15 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           else if (x.k === "col+" && col && i.inCollection(col.id)) i.removeFromCollection(col.id);
           else if (x.k === "col-" && col && !col.deleted && !i.inCollection(col.id)) i.addToCollection(col.id);
           else if (x.k === "field" && String(i.getField(x.fid) || "") === x.val) i.setField(x.fid, x.old);
-          else {
+          else if (x.k === "child") {
+            const from = Zotero.Items.getByLibraryAndKey(libraryID, x.from);
+            const to = Zotero.Items.getByLibraryAndKey(libraryID, x.to);
+            if (!from || from.deleted || !to || i.parentItemID !== to.id) {
+              kept.push(`${key}: ${!from || from.deleted ? x.from + " is no longer there" : "moved again afterwards"}; left as it is`);
+              continue;
+            }
+            i.parentID = from.id;
+          } else {
             if (x.k === "field") kept.push(`${key}: ${x.name} was changed again afterwards; left as it is`);
             continue;
           }
@@ -3533,14 +3605,29 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         required: ["sql"],
         properties: {
           sql: { type: "string", description: "One SELECT statement (WITH … SELECT is fine)" },
-          limit: { type: "integer", default: 200, description: "Most rows to return, up to 5000" },
+          limit: {
+            type: "integer", default: 200,
+            description: "Most rows to return, up to 5000. An answer also holds at most 180,000 characters: " +
+              "a longer result is cut at a whole row and its first line says so and how to get the rest",
+          },
           max_cell: { type: "integer", default: 300, description: "Cut each value to this many characters" },
         },
       },
       async run(a) {
         const limit = Math.min(Math.max(a.limit || 200, 1), 5000);
         const r = await runQuery(a.sql, limit);
-        return SNAP.format(r.columns, r.rows, { maxCell: Math.max(a.max_cell || 300, 10), more: r.more });
+        const maxCell = Math.max(a.max_cell || 300, 10);
+        const text = SNAP.format(r.columns, r.rows, { maxCell, more: r.more });
+        if (text.length <= QUERY_MAX_TEXT) return text;
+        // too long for one answer: return whole rows only, and say so in the first line
+        const lines = text.split("\n");
+        let size = lines[0].length + 400;
+        let n = 0;
+        while (n < r.rows.length && size + lines[n + 1].length + 1 <= QUERY_MAX_TEXT) size += lines[++n].length + 1;
+        return `(CUT: only the first ${n} of ${r.rows.length}${r.more ? "+" : ""} rows are below, because an answer holds ` +
+          `at most ${QUERY_MAX_TEXT} characters. Get the next rows by adding LIMIT ${n} OFFSET ${n} to the SQL, ` +
+          "or select fewer columns, or lower max_cell.)\n" +
+          lines.slice(0, n + 1).join("\n") + `\n(${n} rows; more exist)`;
       },
     },
     {
@@ -3555,6 +3642,9 @@ https://github.com/ChanglinWu/zotero-claude-bridge
         '  {"op":"add_to_collection","keys":[…],"collection":"key or path"} (path is created if missing)\n' +
         '  {"op":"remove_from_collection","keys":[…],"collection":"…"}\n' +
         '  {"op":"set_fields","items":[{"key":"…","fields":{"title":"…"}}]}\n' +
+        '  {"op":"move_children","from":"COPY","to":"KEEP"}  or "moves":[{"from":…,"to":…},…]: moves the attachments ' +
+        '(with their highlights) and notes of one item to another, e.g. before a duplicate is removed; "what":["attachments"] ' +
+        'or ["notes"] limits it. A file the target already has (same content) stays where it is. Nothing is deleted.\n' +
         '  {"op":"merge","sets":[["KEEP","OTHER",…],…]}  (from find_duplicates mergeable: true; copies go to the trash)\n' +
         "Nothing is ever deleted for good. A plan lasts 60 minutes.",
       annotations: READ,
@@ -3593,7 +3683,7 @@ https://github.com/ChanglinWu/zotero-claude-bridge
       "All in one step, undoable with batch_undo.", ADD_ONCE],
     ["batch_apply_changes", "Apply a plan that changes data",
       "Apply any plan from batch_plan, including ones that remove tags, take items out of collections, change " +
-      "fields or merge duplicates. The database is backed up first and the run is logged; everything except " +
+      "fields, move attachments and notes to another item or merge duplicates. The database is backed up first and the run is logged; everything except " +
       "merges can be undone with batch_undo (merged copies go to Zotero's trash). Only after the user agreed to " +
       "the plan.", CHANGE]].map(([name, title, description, annotations]) => ({
       name, title, description, annotations,
@@ -3621,7 +3711,8 @@ https://github.com/ChanglinWu/zotero-claude-bridge
           applied: r.done.length,
           tagsAdded: count("tag+") || undefined, tagsRemoved: count("tag-") || undefined,
           addedToCollections: count("col+") || undefined, removedFromCollections: count("col-") || undefined,
-          fieldsChanged: count("field") || undefined, setsMerged: r.merged || undefined,
+          fieldsChanged: count("field") || undefined, childrenMoved: count("child") || undefined,
+          setsMerged: r.merged || undefined,
           skipped: r.skipped.slice(0, 30), moreSkipped: Math.max(0, r.skipped.length - 30) || undefined,
           notes: r.notes,
           undo: r.done.some((x) => x.k !== "merge") ? `batch_undo with plan_id ${plan.id}` : undefined,
